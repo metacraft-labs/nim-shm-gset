@@ -61,6 +61,7 @@ import shm_gset/transport
 import shm_gset/platform
 import shm_gset/pool
 import ./xproc
+import ./expected_failure
 
 when not defined(windows):
   # Only for the two cases below that are ABOUT `fork` inheritance and are
@@ -117,6 +118,27 @@ proc deadOwnerPool(args: seq[string]) =
   exitChild(0)                               # no close: files are left
 
 registerChildRole("deadOwnerPool", deadOwnerPool)
+
+proc lateAttacher(args: seq[string]) =
+  ## A descendant of an action that holds the chain's path but has not attached
+  ## yet. It waits for the `go` file, then attaches, emits ONE element, detaches,
+  ## and reports through its exit status: 10 + ord(EmitStatus) after an
+  ## attach, 2 when the attach was refused, 4 when `go` never appeared.
+  let
+    path0 = args[0]
+    go = args[1]
+    elem = args[2]
+  var waited = 0
+  while not fileExists(go):
+    if waited > 20_000: exitChild(4)
+    sleep(1); inc waited
+  var pr = attachProducer(path0)
+  if not pr.available: exitChild(2)
+  let st = pr.emit(bytesOf(elem))
+  pr.detach()
+  exitChild(10 + ord(st))
+
+registerChildRole("lateAttacher", lateAttacher)
 xprocChildEntry()
 
 proc expectedSet(tag: string; n: int): HashSet[string] =
@@ -981,5 +1003,80 @@ suite "the pool's own shutdown":
         " pool lifecycles: ", growth, " bytes"
       check growth < maxGrowthBytes               # PRIMARY ASSERTION
       check shardFileCount(dir) == 0              # ...and nothing on disk either
+
+
+# ---------------------------------------------------------------------------
+# a producer that attaches after the chain was recycled
+# ---------------------------------------------------------------------------
+#
+# The quiescence check in `reset` protects the producers REGISTERED when it
+# scans. A process of action A that holds the chain's path but has not attached
+# yet (a paused descendant, or a fork child between its detach and its
+# re-attach) is invisible to it. The pool resets the chain and leases it to
+# action B; the late process then attaches cleanly, because the seal is clear,
+# and its element lands in B's set. The README's claim that "one action's
+# dependencies can never be attributed to another" does not hold for it.
+#
+# The late process is a real child process (`tests/xproc.nim`), started while A
+# holds the lease and released by a file once B holds it.
+
+suite "a producer that attaches after a reset":
+
+  test "a producer of A that attaches before the recycle leaves nothing in B":
+    # CONTROL: the same child, released while A still holds the lease. Its
+    # element is A's; the recycle drops it, and B's set is empty.
+    let dir = freshDir("late-attach-before")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
+      maxIdle = 2)
+    var a = p.acquire("action-a")
+    check a.available
+    let pathA = a.path0
+    let go = dir / "go"
+    var c = startChild("lateAttacher", pathA, go, "from-a")
+    writeFile(go, "")
+    check waitChild(c) == 10 + ord(emInserted)   # it attached and inserted
+    check "from-a" in unionOfLease(a)
+    a.release()
+    var b = p.acquire("action-b")
+    check b.available
+    check b.path0 == pathA                       # the same chain, recycled
+    check p.stats.recycledAcquires == 1
+    check unionOfLease(b).len == 0
+    b.release()
+    check p.close() == 0
+
+  expectedFailure "a producer of A that attaches after the recycle cannot insert into B":
+    let dir = freshDir("late-attach-after")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
+      maxIdle = 2)
+    var a = p.acquire("action-a")
+    check a.available
+    let pathA = a.path0
+    let genA = a.generation
+    let go = dir / "go"
+    # A's descendant exists and holds A's path, but has not attached.
+    var c = startChild("lateAttacher", pathA, go, "from-a")
+    a.release()
+    var b = p.acquire("action-b")
+    # Fixture: B was given A's chain, recycled by a reset that succeeded.
+    check b.available
+    check b.path0 == pathA
+    check p.stats.recycledAcquires == 1
+    check b.generation > genA
+    writeFile(go, "")
+    let status = waitChild(c)
+    echo "    [late attacher] exit status ", status, " (2 = attach refused, ",
+      "10 + ord(EmitStatus) after an attach; emInserted = ",
+      10 + ord(emInserted), ")"
+    # Fixture: the child ran to the end (attached and emitted, or was refused).
+    check status == 2 or status in 10 .. 10 + ord(high(EmitStatus))
+    # The attribution claim: nothing A's process emits is in B's set.
+    checkFixed("from-a" notin unionOfLease(b))
+    b.release()
+    check p.close() == 0
+
+reportExpectedFailures()
 
 reportNotApplicable()
