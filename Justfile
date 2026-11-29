@@ -34,12 +34,22 @@ nim_flags := "--hints:off --threads:on --warning:BareExcept:off --path:src --pat
 #
 # THE COUNT IS NOW PER-PLATFORM, because the suite runs natively on Windows too:
 #
-#   Linux   x86-64   145 [OK]  0 [FAILED]  0 [SKIPPED]  (re-measured 2026-11-22)
+#   Linux   x86-64   151 [OK]  0 [FAILED]  0 [SKIPPED]  (re-measured 2026-11-29)
+#                    of which 3 are `[OK] EXPECTED FAILURE: ...` cases
 #   Windows x86-64   112 [OK]  0 [FAILED]  0 [SKIPPED]  + 3 NOT-APPLICABLE
 #                    (2026-09-14; NOT re-measured since)
 #
 # The Linux count was already 130 before the `emitNoGrow` cases (+6) were
 # added, so the reconciliation below describes the 2026-09-14 counts only.
+#
+# THREE [OK] LINES ARE KNOWN DEFECTS, NOT PASSES. A case written with
+# `expectedFailure` (tests/expected_failure.nim) asserts the FIXED behaviour
+# with `checkFixed`; it reports `[OK] EXPECTED FAILURE: <name>` while the
+# defect is present and turns `[FAILED]` with `UNEXPECTED PASS` when the
+# behaviour is fixed. Each file that has one prints an `[EXPECTED-FAILURE]`
+# roll-up at its end, and each has a must-pass control beside it. The
+# pid-reuse pair in test_shm_gset_reset.nim (control and expected failure)
+# needs a Linux pid namespace and is declared not-applicable on other platforms.
 #
 # The two reconcile exactly. Three cases assert POSIX PROCESS SEMANTICS that
 # have no Windows counterpart — a `fork` child holding an inherited `ptr

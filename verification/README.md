@@ -121,8 +121,13 @@ suite now runs NATIVELY ON WINDOWS as well, so the count is per-platform:
 
 | platform | `[OK]` | `[FAILED]` | `[SKIPPED]` | not-applicable |
 |---|---|---|---|---|
-| Linux x86-64 (re-measured 2026-11-22) | 145 | 0 | 0 | 0 |
+| Linux x86-64 (re-measured 2026-11-29) | 151, of which 3 are `EXPECTED FAILURE` cases | 0 | 0 | 0 |
 | Windows x86-64 (2026-09-14, not re-measured since) | 112 | 0 | 0 | 3 |
+
+Three of the Linux `[OK]` lines are known defects held as strict expected
+failures (`tests/expected_failure.nim`): each asserts the fixed behaviour,
+reports `[OK] EXPECTED FAILURE: <name>` while the defect is present, and
+fails with `UNEXPECTED PASS` once it is fixed.
 
 The Linux count was already 130 before the six `emitNoGrow` cases were added,
 so the reconciliation below describes the 2026-09-14 counts only. The
