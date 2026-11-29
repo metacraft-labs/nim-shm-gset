@@ -45,6 +45,15 @@ type
     # end so every earlier point keeps its ordinal.
     spShardFileProbe      ## about to issue a filesystem call for a shard file
                           ## this handle has not mapped
+    # --- producer-registry seam ---
+    # Fires in an ATTACHER's dead-entry scan (`reclaimDeadProducers`, run when
+    # the registry looks full), after it judged an entry's pid dead and before
+    # its CAS clears the entry. It is how a test pauses a scanner between the
+    # judgement and the clear, and so how pid reuse inside that window is
+    # driven deterministically. Appended so every earlier point keeps its
+    # ordinal.
+    spBeforeDeadProducerClear ## a registry entry's pid was judged dead; about
+                              ## to CAS the entry to 0
 
   ScheduleHook* = proc (point: SchedulePoint) {.gcsafe, raises: [].}
 

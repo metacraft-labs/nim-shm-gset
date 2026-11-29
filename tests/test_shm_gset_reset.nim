@@ -51,11 +51,13 @@
 ##   * a producer the registry could not track, which must refuse with a
 ##     DIFFERENT status because that refusal may be permanent.
 
-import std/[algorithm, monotimes, os, sets, strutils, times, unittest]
+import std/[algorithm, monotimes, os, osproc, sequtils, sets, strutils, tables,
+  times, unittest]
 import shm_gset
 import shm_gset/transport
 import shm_gset/platform
 import ./xproc
+import ./expected_failure
 
 when not defined(windows):
   # For the cases that are ABOUT POSIX process semantics and say so: the
@@ -291,6 +293,129 @@ when defined(windows):
   registerChildRole("committingResetter", committingResetter)
 
 xprocChildEntry()
+
+# --- pid reuse while an attacher's dead-entry scan is paused ---------------
+#
+# The scenario runs in a process of its own, re-executed under
+# `unshare -Ur --pid --fork --mount-proc`: inside a new pid namespace,
+# writing `ns_last_pid` chooses the next pid, so the reuse is real and needs no
+# wrap-around. It prints `KEY=VALUE` lines, and the unittest case below asserts
+# on them. Linux only, because no other platform lets a test choose a pid.
+
+when defined(linux):
+  const PidReuseFlag = "--pid-reuse-scenario"
+
+  var
+    gReuse, gHookFired, gInHook: bool
+    gPath0, gFixtureErr: string
+    gDeadPid, gReusePid: Pid
+    gReleaseFd: cint = -1
+
+  proc registryEntries(path0: string): seq[uint64] =
+    for i in 0 ..< MaxRegisteredProducers:
+      result.add headerU64(path0, ShOffProducers + i * 8)
+
+  proc reuseHook(point: SchedulePoint) {.gcsafe, raises: [].} =
+    ## Fires once, in attacher S's dead-entry scan, after S judged the dead
+    ## pid's entry dead and before its CAS. With `gReuse` it does what the rest
+    ## of the system may do in that window: a second attacher clears the entry,
+    ## takes it and detaches, and the OS gives the dead pid to a new producer P,
+    ## which registers in the freed entry.
+    if point != spBeforeDeadProducerClear or gInHook or gHookFired: return
+    {.gcsafe.}:
+      gInHook = true
+      gHookFired = true
+      if gReuse:
+        try:
+          var second = attachSet(gPath0)
+          if not second.available: gFixtureErr.add "second-attach;"
+          second.detach()
+          writeFile("/proc/sys/kernel/ns_last_pid", $(int(gDeadPid) - 1))
+          var ready, release: array[2, cint]
+          if pipe(ready) != 0 or pipe(release) != 0:
+            gFixtureErr.add "pipe;"
+          let pid = fork()
+          if pid == 0:
+            discard posix.close(ready[0])
+            discard posix.close(release[1])
+            var pr = attachSet(gPath0)
+            var b = (if pr.available: 'y' else: 'n')
+            discard posix.write(ready[1], addr b, 1)
+            var x: char
+            discard posix.read(release[0], addr x, 1)  # until the parent closes
+            pr.detach()
+            quitChild(0)
+          discard posix.close(ready[1])
+          discard posix.close(release[0])
+          gReusePid = pid
+          gReleaseFd = release[1]
+          var b: char
+          if posix.read(ready[0], addr b, 1) != 1 or b != 'y':
+            gFixtureErr.add "P-attach;"
+          discard posix.close(ready[0])
+        except CatchableError, Defect:
+          gFixtureErr.add getCurrentExceptionMsg() & ";"
+      gInHook = false
+
+  proc pidReuseScenario(dir: string; reuse: bool) =
+    proc put(k, v: string) = echo k, "=", v
+    var host = createSet(dir, "io-mon", "run", shard0Cap = 64,
+      shard0ArenaCap = 4096)
+    gPath0 = host.path0
+    # D: a producer that attaches and dies without detaching, then is reaped,
+    # so its pid is free and its registry entry holds a dead pid.
+    let d = fork()
+    if d == 0:
+      var pr = attachSet(gPath0)
+      quitChild(if pr.available: 0 else: 2)
+    var st: cint
+    discard waitpid(d, st, 0)
+    gDeadPid = d
+    put "D_EXIT", $WEXITSTATUS(st)
+    put "D_PID", $d
+    # Fill every other entry with live producers (this process), so the next
+    # attacher finds the registry full and runs the dead-entry scan.
+    var fill: seq[ShmGSet]
+    for i in 0 ..< MaxRegisteredProducers - 1: fill.add attachSet(gPath0)
+    let before = registryEntries(gPath0)
+    put "FULL_BEFORE", $(before.allIt(it != 0'u64))
+    put "D_ENTRY_BEFORE", $(uint64(d) in before)
+    gReuse = reuse
+    setScheduleHook(reuseHook)
+    var s = attachSet(gPath0)                  # S
+    setScheduleHook(nil)
+    put "S_AVAILABLE", $s.available
+    put "HOOK_FIRED", $gHookFired
+    put "FIXTURE_ERR", gFixtureErr
+    put "P_PID", $gReusePid
+    let after = registryEntries(gPath0)
+    put "P_REGISTERED", $(gReusePid != 0 and uint64(gReusePid) in after)
+    put "D_ENTRY_AFTER", $(uint64(d) in after)
+    put "ATTACHED", $host.attachedProducers
+    # Every producer of this process detaches; only P, if any, is left.
+    for f in fill.mitems: f.detach()
+    s.detach()
+    put "RESET", $host.reset("next")
+    if gReleaseFd >= 0:
+      discard posix.close(gReleaseFd)
+      var pst: cint
+      discard waitpid(gReusePid, pst, 0)
+    host.detach()
+
+  if paramCount() >= 3 and paramStr(1) == PidReuseFlag:
+    pidReuseScenario(paramStr(2), paramStr(3) == "reuse")
+    quit(0)
+
+  proc runPidReuse(dir, mode: string): Table[string, string] =
+    let (output, code) = execCmdEx(quoteShellCommand(["unshare", "-Ur",
+      "--pid", "--fork", "--mount-proc", getAppFilename(), PidReuseFlag, dir,
+      mode]))
+    result["EXIT"] = $code
+    for line in output.splitLines:
+      let eq = line.find('=')
+      if eq > 0: result[line[0 ..< eq]] = line[eq + 1 .. ^1]
+    echo "    [pid-reuse scenario, ", mode, "] ",
+      output.strip.splitLines.join("  ")
 
 proc waitGone(pid: uint64; timeoutMs = 5000) =
   ## Poll until `pid` is really gone. It is a DESCENDANT, not a child — it was
@@ -1110,5 +1235,54 @@ suite "recycle soak":
     check maxShards >= 4                        # the chain really did grow
     host.assertNoAbsolutePointers()
     host.detach()
+
+
+suite "an attacher's dead-entry scan and pid reuse":
+  when not defined(linux):
+    notApplicableHere("a scanner that pauses on a dead pid clears it when nothing reused it",
+      "the case drives pid reuse deterministically by writing ns_last_pid " &
+      "inside a new Linux pid namespace; no other platform lets a test " &
+      "choose the next pid.")
+    notApplicableHere("a scanner that pauses on a dead pid cannot clear a live producer that reused it",
+      "as above: deterministic pid reuse needs a Linux pid namespace.")
+  else:
+    test "a scanner that pauses on a dead pid clears it when nothing reused it":
+      # CONTROL: the same schedule with nothing done in the window. S clears
+      # the dead entry and takes it, which must still happen after the fix.
+      let dir = freshDir("pidreuse-control")
+      defer: removeDir(dir)
+      let o = runPidReuse(dir, "control")
+      check o.getOrDefault("EXIT") == "0"
+      check o.getOrDefault("D_EXIT") == "0"
+      check o.getOrDefault("FULL_BEFORE") == "true"
+      check o.getOrDefault("D_ENTRY_BEFORE") == "true"
+      check o.getOrDefault("HOOK_FIRED") == "true"
+      check o.getOrDefault("FIXTURE_ERR") == ""
+      check o.getOrDefault("S_AVAILABLE") == "true"
+      check o.getOrDefault("D_ENTRY_AFTER") == "false"
+      check o.getOrDefault("ATTACHED") == $MaxRegisteredProducers
+      check o.getOrDefault("RESET") == $rsReset
+
+    expectedFailure "a scanner that pauses on a dead pid cannot clear a live producer that reused it":
+      let dir = freshDir("pidreuse")
+      defer: removeDir(dir)
+      let o = runPidReuse(dir, "reuse")
+      # Fixture: the registry was full with one dead entry, S paused on it,
+      # and P really was given the dead pid and attached in the window.
+      check o.getOrDefault("EXIT") == "0"
+      check o.getOrDefault("D_EXIT") == "0"
+      check o.getOrDefault("FULL_BEFORE") == "true"
+      check o.getOrDefault("D_ENTRY_BEFORE") == "true"
+      check o.getOrDefault("HOOK_FIRED") == "true"
+      check o.getOrDefault("FIXTURE_ERR") == ""
+      check o.getOrDefault("S_AVAILABLE") == "true"
+      check o.getOrDefault("P_PID") == o.getOrDefault("D_PID")
+      # P is attached and alive: its entry survives S's clear, it is counted
+      # (127 fill producers + S + P), and reset refuses while it lives.
+      checkFixed(o.getOrDefault("P_REGISTERED") == "true")
+      checkFixed(o.getOrDefault("ATTACHED") == $(MaxRegisteredProducers + 1))
+      checkFixed(o.getOrDefault("RESET") == $rsBusyProducers)
+
+reportExpectedFailures()
 
 reportNotApplicable()

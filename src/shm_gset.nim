@@ -1381,6 +1381,7 @@ when shmGSetSupported:
       let off = ShOffProducers + i * 8
       var pid = loadU64Acquire(base, off)
       if pid == 0'u64 or pidAlive(pid): continue
+      scheduleHook(spBeforeDeadProducerClear)
       discard casU64(base, off, pid, 0'u64)
 
   proc registerProducer(base: ShmBase): int =
