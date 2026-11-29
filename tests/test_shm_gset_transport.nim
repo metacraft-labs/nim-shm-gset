@@ -12,7 +12,9 @@
 
 import std/[os, sets, strutils, unittest]
 import shm_gset/transport
+from shm_gset import hashKey
 import ./xproc
+import ./expected_failure
 when defined(posix):
   import std/posix
 
@@ -282,3 +284,97 @@ suite "emitNoGrow: the async-signal-safe, never-growing emit":
       check got == toHashSet(@["sig"])
       signalProducer.detach()
       host.finish()
+
+# --- the final union and a producer that is still attached (LF-1) -----------
+#
+# The documented host order is: read the union with `items`, then `finish`
+# (mark the consumer gone, unmap). Nothing closes admission before the read, so
+# a producer that is still attached can publish into a slot the walk has
+# already passed. Its `emit` returns `emInserted`, the element is in the chain,
+# and it is in no union and no counter. LF-1 allows an element to be missing
+# from the union only with an explicit loss marker; the one the read side has
+# is `growthFailures`, which a consumer reads AFTER the union.
+#
+# The walk is paused without a seam: `items` is an iterator, so the consumer's
+# loop body runs between two slots of the walk. The producer is in-process,
+# because the property is about the chain (the same convention as the pool
+# suite); the insert path is the shipped one.
+
+const
+  lateCap = 1024
+  lateDeps = 100
+
+proc homeSlot(e: string): int =
+  int(hashKey(IdentityKey, bytesOf(e)) and uint64(lateCap - 1))
+
+proc lateElementBelow(deps: openArray[string]): string =
+  ## An element whose home slot is below every slot the `deps` occupy, so once
+  ## a walk has yielded all of them it has passed the slot this one lands in.
+  var lowest = lateCap
+  for d in deps: lowest = min(lowest, homeSlot(d))
+  doAssert lowest > 0, "fixture: the deps occupy slot 0"
+  for i in 0 ..< 1_000_000:
+    let e = "late/dep-" & $i
+    if homeSlot(e) < lowest: return e
+  doAssert false, "fixture: no element hashes below slot " & $lowest
+
+proc depNames(): seq[string] =
+  for j in 0 ..< lateDeps: result.add "edge/dep-" & $j
+
+suite "the final union and a producer that is still attached (LF-1)":
+  test "an element emitted before the final read is in the union":
+    # CONTROL: the same chain, elements and late element, emitted before the
+    # walk starts. It is collected, so the case below fails for the timing,
+    # not for the element or the fixture.
+    let dir = freshDir("final-union-before")
+    defer: removeDir(dir)
+    var host = startHost(dir, "edge", shard0Cap = lateCap)
+    check host.available
+    var pr = attachProducer(host.path0)
+    check pr.available
+    let deps = depNames()
+    for d in deps: check pr.emit(bytesOf(d)) == emInserted
+    let late = lateElementBelow(deps)
+    check pr.emit(bytesOf(late)) == emInserted
+    var got = initHashSet[string]()
+    for e in host.items: got.incl strOf(e)
+    check late in got
+    check got.len == lateDeps + 1
+    check host.growthFailures() == 0'u64
+    pr.detach()
+    host.finish()
+
+  expectedFailure "an insert that succeeds while the final union is read is in it or marks it incomplete":
+    let dir = freshDir("final-union-during")
+    defer: removeDir(dir)
+    var host = startHost(dir, "edge", shard0Cap = lateCap)
+    check host.available
+    var pr = attachProducer(host.path0)
+    check pr.available
+    let deps = depNames()
+    for d in deps: check pr.emit(bytesOf(d)) == emInserted
+    let late = lateElementBelow(deps)
+    var got = initHashSet[string]()
+    var yielded = 0
+    var lateStatus = emUnavailable
+    for e in host.items:
+      got.incl strOf(e)
+      inc yielded
+      if yielded == lateDeps:
+        # The walk has yielded every element, so it is past every slot they
+        # occupy, and the late element's home slot is below all of them.
+        lateStatus = pr.emit(bytesOf(late))
+    # Fixture: the producer was admitted, and the element really is in the
+    # chain (a second walk, after the first ended, sees it).
+    check lateStatus == emInserted
+    check yielded >= lateDeps
+    var again = initHashSet[string]()
+    for e in host.items: again.incl strOf(e)
+    check late in again
+    # LF-1: an element whose emit returned emInserted is in the union, or the
+    # union is marked incomplete.
+    checkFixed(late in got or host.growthFailures() > 0'u64)
+    pr.detach()
+    host.finish()
+
+reportExpectedFailures()
