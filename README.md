@@ -416,9 +416,17 @@ consumer gone (so a late producer of the finished action fast-fails with
 be given); acquire's reset re-arms it. That is asserted against a real producer
 still attached across the boundary, in
 `release_marks_the_consumer_gone_for_a_late_producer`: its next `emit` after the
-release returns `emConsumerGone`, and the condemned chain cannot link a new
-shard file either — which is what makes retirement's unlink safe under an
-attached producer.
+release returns `emConsumerGone`, and it links no new shard file.
+
+That check at the start of an `emit` does not fence an insert already past it,
+and such an insert may be about to grow the chain. **Linking a shard and retiring
+a chain are serialized**: both take one per-chain exclusion that a process's death
+releases, and a producer links a shard only after re-reading, inside that
+exclusion, that the chain is not retired. Retirement marks the chain retired and
+then unlinks inside the same exclusion. So a shard is either linked before
+retirement's unlink, which then removes it, or not linked at all; a producer
+that dies mid-growth leaves either no new file or a linked one that retirement
+removes. This is what makes retirement's unlink safe under an attached producer.
 
 **`SetPool` is a `ptr`, not a `ref`, and that is load-bearing.** ORC's reference
 counts are atomic only under `-d:gcAtomicArc`, so handing a `ref` to N host
