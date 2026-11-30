@@ -53,6 +53,12 @@ regardless of write order, writer, or duplication.
   (`reapStaleSegmentsDetailed` reports it per collected chain, `runId` reads it
   off an attached chain), so a recycled chain is re-stamped in place and can
   never carry a stale name-borne `runId`.
+- **One principal per chain.** Every process that maps a chain runs as the user
+  that created it: a shard file is created owner-only, with mode `0600` passed
+  to `open` on POSIX and a protected owner-only DACL passed to `CreateFileW` on
+  Windows. Any mapper can write every word of a chain, so the CAS protocol
+  orders cooperating processes and authorises nothing; a chain, and a
+  `SetPool` that recycles it, serves one user's work only.
 - **Deterministic schedule hooks** (`-d:shmGSetScheduleHooks`): test-only seams
   at every CAS/publish site so interleavings can be driven deterministically.
 - **Linux, macOS and Windows**, natively. Nothing about the algorithm was ever
@@ -245,8 +251,10 @@ atomically, and a claim that is not atomic is a torn slot. The per-shard arena
 bump pointer, occupancy counter and growth-failure counter are stamped the same
 way, so each **rebases itself** on first use in a new generation and reset does
 not have to walk the chain to reclaim them either. Stale bytes stay resident but
-are unreachable, because no slot referencing them matches the current
-generation.
+are unreachable through the set, because no slot referencing them matches the
+current generation; a process that maps the shard can still read them, which is
+why a chain is recycled only within one principal (see *One principal per
+chain*).
 
 Two bounds follow from the packing and are ENFORCED rather than assumed:
 a shard file may not reach `MaxShardBytes` (4 GiB — growth past it is a
@@ -269,8 +277,8 @@ chain generation is a library-level concept that every key discipline needs, so
 it belongs in the header.
 
 This is also what makes recycling *correct* rather than merely cheap: entries
-from the previous action cannot be read back, so one action's dependencies can
-never be attributed to another.
+from the previous action cannot be read back through the set, so one action's
+dependencies can never be attributed to another.
 
 ### The quiescence precondition is the crux
 
