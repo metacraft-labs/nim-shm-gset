@@ -101,8 +101,20 @@ thing, and makes them a compile-time parameter `K` of `ShmGSetT[K]`:
 `typedesc[K]`, resolved and inlined at instantiation — no vtable, no indirect
 call, no heap, and nothing added to shared memory. A policy may additionally
 enlarge the per-chain control block (`extraControlWords`, e.g. for a generation
-counter that orders tombstones) and must then override `keyFormatVersion` so a
-chain is never attached under a different discipline.
+counter that orders tombstones).
+
+The hooks of one policy must agree, and nothing checks that at run time:
+
+- `identityEq` is an equivalence under which equal elements are interchangeable
+  (the slot-claim keeps whichever it saw first).
+- Two elements `identityEq` calls equal have equal `identityFp` and equal
+  primary-key bytes, so they share one probe run and the fingerprint never
+  rejects an equal element before the authoritative comparison.
+- `primaryKeySpan`, `hashKey` and `identityFp` are pure functions of the
+  element's bytes, with no per-process seed: every process that maps a chain
+  places and fingerprints an element identically.
+- A policy that changes any hook, or `extraControlWords`, overrides
+  `keyFormatVersion`, so a chain is never attached under a different discipline.
 
 `ShmGSet = ShmGSetT[IdentityKey]` makes all three projections the identity, which
 is io-mon's discipline: same API, same probe behaviour, and **byte-identical
