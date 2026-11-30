@@ -18,7 +18,7 @@ regardless of write order, writer, or duplication.
   per-element mutable value and no atomic value read-modify-write**, so the
   lost-update race class does not exist.
 - **Dedup at the source.** Re-observing an element is one CAS that finds it
-  present and returns; the structure is bounded by *distinct* elements, not
+  present and returns; the table is bounded by *distinct* elements, not
   *events*. A probe storm (the same path stat'd thousands of times) collapses,
   so backpressure never arises — no producer ever blocks, no consumer drains.
 - **Lock-free open-addressed hash table**, linear-probe on collision.
@@ -39,7 +39,12 @@ regardless of write order, writer, or duplication.
   discoverable data.
 - **Intern arena**: an append-only bump allocator holds the variable-length
   element bytes; the slot references its record by offset (no hot-path heap
-  allocation on insert).
+  allocation on insert). A record is reserved before its slot is claimed, so
+  arena use is the distinct elements plus the records of inserts that lost the
+  slot race to an equal element or died between reserve and publish. Those
+  records are unreachable and are reclaimed by the next reset; an arena that runs
+  out grows the chain like a full table does, and a chain that cannot grow
+  reports saturation.
 - **Single-threaded final merge**: the reader unions all shards into the
   authoritative distinct set (`items` / `snapshot`).
 - **Reaper** (`reapStaleSegments(dir, appId)`): cross-restart GC of shard files
