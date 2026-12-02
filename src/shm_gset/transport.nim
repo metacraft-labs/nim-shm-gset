@@ -221,3 +221,24 @@ proc readPolicyWord*[K](h: var SetHostT[K]; word: int): PolicyWordRead =
   result.status = pwrRead
   result.generation = h.s.generation
   result.value = h.s.controlWord(word)
+
+proc readPolicyWord*[K](p: var SetProducerT[K]; word: int): PolicyWordRead =
+  ## The producer's counterpart of the host's checked acquire read: extra
+  ## control word `word` of the control block in the shard0 this producer
+  ## attached, read through its own mapping. A consumer that publishes a
+  ## value to its producers (one written before any producer exists) needs
+  ## each producer to read it from the chain the producer is registered
+  ## against; a second attachment of the same path could reach a different
+  ## file if the path were retargeted in between. Read-only: the producer
+  ## handle exposes no write to policy words (other attachments can still
+  ## write them, so a consumer must not treat a word producers could have
+  ## changed as trusted). Do not call it concurrently with `emit` on the same
+  ## handle: growth may reallocate the handle's shard list (`shards`).
+  mixin extraControlWords
+  if word < 0 or word >= extraControlWords(K):
+    return PolicyWordRead(status: pwrInvalidWord)
+  if not p.s.available:
+    return PolicyWordRead(status: pwrUnavailable)
+  result.status = pwrRead
+  result.generation = p.s.generation
+  result.value = p.s.controlWord(word)

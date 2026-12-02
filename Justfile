@@ -117,6 +117,7 @@ test: check-runner-parity
     nim c -r {{nim_flags}} tests/test_shm_gset.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_transport.nim
     nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_generation_publisher.nim
+    nim c -r {{nim_flags}} tests/test_producer_policy_word.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_lf5.nim
     # Reaper identity: runId lives in the shard HEADER, not the file name —
     # header attribution, appId scoping, both staleness axes, and migration of a

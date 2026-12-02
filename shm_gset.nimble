@@ -49,6 +49,7 @@ task test, "Build + run the nim-shm-gset test suite":
   # lossless-capture gates and were reachable from the Justfile only.
   exec "nim c -r " & testFlags & " tests/test_shm_gset_transport.nim"
   exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_generation_publisher.nim"
+  exec "nim c -r " & testFlags & " tests/test_producer_policy_word.nim"
   # LF-5 (oversize is not loss): an element larger than a shard's arena is
   # captured by GROWTH, and a genuinely impossible allocation surfaces as
   # SIGNALLED saturation rather than a silent drop. Also Justfile-only until now.

@@ -172,7 +172,11 @@ transport lifecycle. Create with `startHostT(dir, runId, K)`, attach with
 `attachProducerT(path0, K)`, and use the existing read/emit/reset/finish methods.
 `SetHost` and `SetProducer` remain aliases for `IdentityKey`; the default pool
 and default shard bytes are unchanged. `readPolicyWord(index)` on a typed host
-returns a checked status plus the acquire-read generation and word. Serialize
+returns a checked status plus the acquire-read generation and word. A typed
+producer has the same read-only `readPolicyWord(index)`, through its own
+mapping of the shard0 it attached, so a value the consumer published before any
+producer attached is read from the chain the producer is registered against.
+Do not call it concurrently with `emit` on the same handle. Serialize
 host reset/finalization with reads, as with snapshots.
 
 Copies of ordinary handles share the mapping lifetime and do not create
