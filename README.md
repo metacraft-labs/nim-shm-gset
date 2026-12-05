@@ -46,7 +46,9 @@ regardless of write order, writer, or duplication.
   out grows the chain like a full table does, and a chain that cannot grow
   reports saturation.
 - **Single-threaded final merge**: the reader unions all shards into the
-  authoritative distinct set (`items` / `snapshot`).
+  authoritative distinct set. The final union is taken by `collectFinal`
+  (§"The final union"), which first closes admission and waits for inserts in
+  flight; `items` / `snapshot` read a set that may still be growing.
 - **Reaper** (`reapStaleSegments(dir, appId)`): cross-restart GC of shard files
   whose owner is gone (boot-id + owner-pid staleness, `flock`-guarded against a
   starting run). SCOPED to one `appId`: anchors are named
@@ -156,12 +158,37 @@ discard p.insert(elementBytes)         # isInserted | isExists | isSaturated | i
 # so the element's absence is still signalled.
 discard p.insertNoGrow(lossElementBytes)
 
-# CONSUMER: single-threaded union (source of truth for the depfile).
-for element in s.items: ...
+# CONSUMER: the final union (source of truth for the depfile), taken after
+# admission is closed and inserts in flight have drained (§"The final union").
+let final = s.collectFinal(drainBound)
+for element in final.elements: ...
+if not final.complete: ...              # a producer may still insert ⇒ mcIncomplete
 echo s.shardCount(), s.growthFailures()  # metrics; growthFailures>0 ⇒ mcIncomplete
 # shardCount is the directory view. Inserts go to insertShardIndex(), which
 # can be one lower; a flattener bounds its range by that, not by shardCount.
 ```
+
+### The final union
+
+A walk of `items` while a producer is still attached can pass a slot that the
+producer then fills: its insert returns `isInserted`, and the element is in
+neither the walk nor any loss counter. So the union that is evidence is taken
+by one operation, `collectFinal(bound)`, in three steps:
+
+1. **Close admission.** Mark the consumer gone, so that every insert that
+   starts afterwards fails with `emConsumerGone` instead of succeeding.
+2. **Drain.** Wait, up to `bound`, until no insert that started before the
+   close is still in flight: the producer registry shows no live producer and
+   the chain's count of inserts in flight, which every insert raises before its
+   reserve and lowers after its publish or failure, is zero.
+3. **Union.** Walk every shard once and return the elements, with
+   `complete = true`.
+
+If the drain does not finish within `bound` (a producer that is still alive,
+or one the registry does not track), step 3 still runs and returns
+`complete = false`: the caller reports the evidence as incomplete
+(`mcIncomplete`), never as final. An insert that returned `isInserted` is
+therefore in a complete result, and an incomplete result says so.
 
 ## Reset and recycling
 
@@ -391,7 +418,7 @@ var pool = newSetPool(dir, appId = "io-mon")     # once, per host process
 var lease = pool.acquire(runId)                  # per action
 setEnv("REPRO_MONITOR_DEP_SHM", lease.path0)
 ...
-for element in lease.items: ...                  # the action's evidence
+let evidence = lease.collectFinal(drainBound)    # the action's evidence
 lease.release()                                  # the action ENDS here
 doAssert pool.close() == 0                       # at shutdown; 0 == nothing left
 destroySetPool(pool)                             # ...and free the pool itself
