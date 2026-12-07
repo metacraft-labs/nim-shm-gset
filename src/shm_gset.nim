@@ -282,7 +282,14 @@ const
                                            #      is in progress — closes the
                                            #      attach-during-reset window,
                                            #      see `reset`)
-  # 152 .. 192 reserved
+  ShOffChainBudget* = 152                  # u64: the chain's total shard-byte
+                                           # budget, set by the owner at
+                                           # creation; 0 = none. Read by every
+                                           # process that grows the chain
+                                           # (`appendShardFile`). Was reserved
+                                           # (zero) before, so a chain written
+                                           # by an older build reads "none".
+  # 160 .. 192 reserved
   ShOffRunIdSlots* = 192                   # two runId slots, `generation and 1`
   RunIdSlotBytes* = 128                    # [len u32][pad u32][120 bytes]
   RunIdSlotHdr* = 8                        # bytes before the runId content
@@ -1205,6 +1212,18 @@ when shmGSetSupported:
       # growth FAILS here instead — the SIGNALLED saturation path (LF: never a
       # silent drop, and `growthFailures > 0` grades the edge `mcIncomplete`).
       return false
+    # The chain's byte budget (`ShOffChainBudget`), set by the owner: a shard
+    # that would take the chain's total past it is refused the same way. The
+    # existing shards are summed from their files; growth is rare, so a
+    # `stat` per shard here costs nothing on the insert path.
+    let budget = loadU64Relaxed(s.shards[0].base, ShOffChainBudget)
+    if budget > 0:
+      var total = uint64(size)
+      for i in 0 ..< newIndex:
+        try: total += uint64(getFileSize(shardPath(s, i)))
+        except OSError: discard
+      if total > budget:
+        return false
     var tfd = InvalidShmFile
     var tmp: string
     var attempts = 0
@@ -1269,7 +1288,12 @@ when shmGSetSupported:
     dir / (appId & AppIdSep & $chainSeq & "." & $boot & "." & $ownerPid)
 
   proc createSetT*[K](dir, appId, runId: string; keyPolicy: typedesc[K];
-      shard0Cap = 1024; shard0ArenaCap = 256 * 1024): ShmGSetT[K] =
+      shard0Cap = 1024; shard0ArenaCap = 256 * 1024;
+      chainBudgetBytes = 0'u64): ShmGSetT[K] =
+    ## `chainBudgetBytes` bounds the total size of the chain's shard files
+    ## (0 = no budget): growth that would pass it is a signalled saturation,
+    ## in whichever process grows the chain.
+    ##
     ## CONSUMER/owner side: create shard0 (the well-known anchor) under key
     ## discipline `K` and register this process as the live consumer. Pass
     ## `path0` to producers via `REPRO_MONITOR_DEP_SHM`. `appId` tags the chain
@@ -1336,15 +1360,19 @@ when shmGSetSupported:
     # Register consumer liveness (LF-4 / reaper).
     storeU64Relaxed(result.shards[0].base, ShOffConsumerBoot, result.boot)
     storeU64Relaxed(result.shards[0].base, ShOffConsumerPid, currentPid())
+    # Before liveness is published, so no producer can attach and grow the
+    # chain without seeing it.
+    storeU64Relaxed(result.shards[0].base, ShOffChainBudget, chainBudgetBytes)
     storeU64Release(result.shards[0].base, ShOffConsumerAlive, 1)
     result.failure = afNone
     result.available = true
 
   proc createSet*(dir, appId, runId: string; shard0Cap = 1024;
-      shard0ArenaCap = 256 * 1024): ShmGSet =
+      shard0ArenaCap = 256 * 1024; chainBudgetBytes = 0'u64): ShmGSet =
     ## `createSetT` at the default key discipline (key ≡ element) — io-mon's
     ## entry point, unchanged.
-    createSetT(dir, appId, runId, IdentityKey, shard0Cap, shard0ArenaCap)
+    createSetT(dir, appId, runId, IdentityKey, shard0Cap, shard0ArenaCap,
+      chainBudgetBytes)
 
   # --- producer registry (the quiescence evidence `reset` needs) -------------
   #
@@ -1914,6 +1942,11 @@ when shmGSetSupported:
         result += genStampedValue(
           loadU64Relaxed(s.shards[k].base, ShOffOccupied), gen)
 
+  proc chainBudgetBytes*[K](s: var ShmGSetT[K]): uint64 =
+    ## The chain's total shard-byte budget set by its owner; 0 = none.
+    if not s.available or s.shards.len == 0: return 0
+    loadU64Relaxed(s.shards[0].base, ShOffChainBudget)
+
   proc growthFailures*[K](s: var ShmGSetT[K]): uint64 =
     ## SIGNALLED saturation count (failed growths, newest-shard map failures on
     ## insert, `insertNoGrow` refusals, and reader walks that skipped a shard
@@ -2373,10 +2406,11 @@ else:
       chainSeq, boot, ownerPid: uint64): string =
     dir & "/" & appId & "~" & $chainSeq & "." & $boot & "." & $ownerPid
   proc createSetT*[K](dir, appId, runId: string; keyPolicy: typedesc[K];
-      shard0Cap = 1024; shard0ArenaCap = 256 * 1024): ShmGSetT[K] =
+      shard0Cap = 1024; shard0ArenaCap = 256 * 1024;
+      chainBudgetBytes = 0'u64): ShmGSetT[K] =
     ShmGSetT[K](available: false, dir: dir)
   proc createSet*(dir, appId, runId: string; shard0Cap = 1024;
-      shard0ArenaCap = 256 * 1024): ShmGSet =
+      shard0ArenaCap = 256 * 1024; chainBudgetBytes = 0'u64): ShmGSet =
     ShmGSet(available: false, dir: dir)
   proc attachSetT*[K](path0: string; keyPolicy: typedesc[K]): ShmGSetT[K] =
     ShmGSetT[K](available: false, path0: path0)
@@ -2404,6 +2438,7 @@ else:
   proc insertShardIndex*[K](s: var ShmGSetT[K]): int = -1
   proc claimedSlots*[K](s: var ShmGSetT[K]): uint64 = 0
   proc growthFailures*[K](s: var ShmGSetT[K]): uint64 = 0
+  proc chainBudgetBytes*[K](s: var ShmGSetT[K]): uint64 = 0
   proc markConsumerGone*[K](s: var ShmGSetT[K]) = discard
   proc runId*[K](s: ShmGSetT[K]): string = ""
   proc consumerAlive*[K](s: ShmGSetT[K]): bool = false

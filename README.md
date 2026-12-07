@@ -314,6 +314,17 @@ reused stamp, and the alternative — scrubbing every slot on wrap — is both
 O(capacity) and NOT crash-atomic, since it destroys the old contents before the
 commit point.
 
+**A chain byte budget is optional and chosen by the owner.**
+`createSet(..., chainBudgetBytes = N)` (and `startHost(..., chainBudgetBytes =
+N)`) stores `N` in shard0's header, at a word that older builds left reserved
+and zero, so a chain written by an older build reads "no budget". Whichever
+process grows the chain, owner or producer, refuses a new shard that would take
+the total size of the chain's shard files past `N`, and that refusal is the same
+SIGNALLED saturation as the per-shard cap: `isSaturated` from `insert`, and
+`growthFailures() > 0`. `chainBudgetBytes()` reads it back; 0 means no budget,
+the default. Without a budget a chain is bounded only by the per-shard cap and
+growth geometry, which at a consumer's default sizes is a figure nobody chose.
+
 The generation is a field of the FIXED header, not a policy-owned
 `extraControlWords` entry. The milestone assumed the latter (the doc comment on
 `extraControlWords` advertises "a global generation counter"), but it is the

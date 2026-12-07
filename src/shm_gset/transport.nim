@@ -115,14 +115,16 @@ proc detach*[K](p: var SetProducerT[K]) = p.s.detach()
 
 proc startHostT*[K](dir, runId: string; policy: typedesc[K];
     appId = "io-mon"; shard0Cap = 1024;
-    shard0ArenaCap = 256 * 1024): SetHostT[K] =
+    shard0ArenaCap = 256 * 1024; chainBudgetBytes = 0'u64): SetHostT[K] =
   ## Create shard0 (the well-known anchor) and register this process as the live
   ## consumer. Hand `path0` to producers via `REPRO_MONITOR_DEP_SHM`. `appId`
   ## scopes the cross-restart reaper so one app never reaps another's segments
   ## (defaults to `"io-mon"`; a different consumer, e.g. reprobuild/codetracer,
   ## passes its own tag).
+  ## `chainBudgetBytes` bounds the chain's total shard bytes (0 = none); see
+  ## `createSetT`.
   result.s = createSetT(dir, appId, runId, K, shard0Cap = shard0Cap,
-    shard0ArenaCap = shard0ArenaCap)
+    shard0ArenaCap = shard0ArenaCap, chainBudgetBytes = chainBudgetBytes)
 
 proc available*[K](h: SetHostT[K]): bool = h.s.available
 proc path0*[K](h: SetHostT[K]): string = h.s.path0
@@ -198,9 +200,10 @@ proc attachProducer*(path0: string; maxElementBytes = 0): SetProducer =
   attachProducerT(path0, IdentityKey, maxElementBytes)
 
 proc startHost*(dir, runId: string; appId = "io-mon"; shard0Cap = 1024;
-    shard0ArenaCap = 256 * 1024): SetHost =
+    shard0ArenaCap = 256 * 1024; chainBudgetBytes = 0'u64): SetHost =
   ## Default-policy host, also used by the unchanged default pool.
-  startHostT(dir, runId, IdentityKey, appId, shard0Cap, shard0ArenaCap)
+  startHostT(dir, runId, IdentityKey, appId, shard0Cap, shard0ArenaCap,
+    chainBudgetBytes)
 
 type
   PolicyWordReadStatus* = enum
