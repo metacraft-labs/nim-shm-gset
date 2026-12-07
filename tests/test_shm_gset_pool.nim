@@ -109,7 +109,10 @@ proc deadOwnerPool(args: seq[string]) =
     dir = args[0]
     rounds = parseInt(args[1])
     perRound = parseInt(args[2])
-  var cp = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048)
+  # Recycles a grown chain on purpose (see `maxIdleShards`), so the chain the
+  # parent reaps is the one this pool kept.
+  var cp = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
+                      maxIdleShards = 0)
   for r in 0 ..< rounds:
     var cl = cp.acquire("child-" & $r)
     if not cl.available: exitChild(2)
@@ -200,8 +203,12 @@ suite "recycling actually recycles":
     defer:
       removeDir(pooledDir); removeDir(plainDir)
 
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
     var p = newSetPool(pooledDir, "io-mon", shard0Cap = 64,
-      shard0ArenaCap = 2048, maxIdle = 4)
+      shard0ArenaCap = 2048, maxIdle = 4, maxIdleShards = 0)
     var perRound: seq[int]
     var filesPerRound: seq[int]
     var anchors = initHashSet[string]()
@@ -257,8 +264,12 @@ suite "the pool owns reset":
   test "pool_never_hands_out_an_unreset_chain":
     let dir = freshDir("unreset")
     defer: removeDir(dir)
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
     var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
-      maxIdle = 2)
+      maxIdle = 2, maxIdleShards = 0)
 
     # --- STRUCTURAL half: the shapes, not the values. -----------------------
     # A lease cannot be forged (private fields), cannot be recycled, ended or
@@ -435,8 +446,12 @@ suite "the pool under concurrency":
       nThreads = 6
       rounds = 25
       perRound = 300
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
     var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
-      maxIdle = nThreads)
+      maxIdle = nThreads, maxIdleShards = 0)
     gWorkersDone.store(0)
     gWorkersMayExit.store(0)
     var ths: array[nThreads, Thread[WorkerArg]]
@@ -499,7 +514,11 @@ suite "a pooled chain is owned by the POOL's process":
     #       other process (the next test).
     let dir = freshDir("owner")
     defer: removeDir(dir)
-    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048)
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
+    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048, maxIdleShards = 0)
     var anchor = ""
     for r in 0 ..< 20:
       var l = p.acquire("run-" & $r)

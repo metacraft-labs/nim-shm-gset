@@ -192,6 +192,15 @@ therefore in a complete result, and an incomplete result says so.
 
 ## Reset and recycling
 
+**A pool keeps only chains that did not grow.** `newSetPool(...,
+maxIdleShards = 1)` is the default: a chain released with more shards than that
+is retired (`rrGrown` in `stats.retired`) instead of being kept idle, because
+reset keeps a chain's shards and a pool that kept a runaway action's grown chain
+warm would hold it resident for the life of the process. What a pool amortises
+is creating shard0. `maxIdleShards = 0` keeps every chain regardless of size.
+`newSetPool(..., chainBudgetBytes = N)` gives each chain it creates that byte
+budget.
+
 ### Typed transport and prepared generation publication
 
 `SetHostT[K]` and `SetProducerT[K]` carry a custom key policy through the

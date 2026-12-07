@@ -205,6 +205,8 @@ type
     rrGenerationExhausted  ## `rsGenerationExhausted`
     rrUnavailable          ## `rsUnavailable` / `rsNotConsumer`
     rrIdleOverflow         ## released into a full idle list (`maxIdle`)
+    rrGrown                ## released with more shards than `maxIdleShards`:
+                           ## a grown chain is not kept warm
     rrPoolClosed           ## `close`
 
   PoolStats* = object
@@ -263,6 +265,8 @@ type
     dir, appId: string
     shard0Cap, shard0ArenaCap: int
     maxIdle: int
+    maxIdleShards: int
+    chainBudgetBytes: uint64
     busyRetryBudget: int
     idle: seq[PooledChain]
     leasedNow: int
@@ -347,7 +351,8 @@ proc `=copy`*(dst: var SetLease; src: SetLease) {.error:
 
 proc newSetPool*(dir: string; appId = "io-mon"; shard0Cap = 1024;
     shard0ArenaCap = 256 * 1024; maxIdle = 8;
-    busyRetryBudget = 3): SetPool =
+    busyRetryBudget = 3; maxIdleShards = 1;
+    chainBudgetBytes = 0'u64): SetPool =
   ## A pool over `dir`, scoped to `appId` (which is what the cross-restart
   ## reaper uses to avoid touching another app's segments).
   ##
@@ -355,6 +360,15 @@ proc newSetPool*(dir: string; appId = "io-mon"; shard0Cap = 1024;
   ## amortisation costs. `busyRetryBudget` is how many consecutive
   ## `rsBusyProducers` refusals a chain may accumulate, across acquires, before
   ## it is retired instead of retried.
+  ##
+  ## `maxIdleShards` (default 1): a chain released with more shards than this
+  ## is retired (`rrGrown`) instead of kept warm. Reset keeps a chain's shards,
+  ## so a pool that kept a runaway action's grown chain idle would hold it
+  ## resident for the life of the process; what the pool amortises is creating
+  ## shard0. 0 keeps every chain regardless of size (the old behaviour).
+  ##
+  ## `chainBudgetBytes` is given to every chain the pool creates (see
+  ## `createSetT`); 0 = none.
   ##
   ## The object is allocated with `allocShared0` rather than `new`, so passing
   ## the pool to another thread copies a pointer and touches no reference count
@@ -369,6 +383,8 @@ proc newSetPool*(dir: string; appId = "io-mon"; shard0Cap = 1024;
   result.shard0Cap = shard0Cap
   result.shard0ArenaCap = shard0ArenaCap
   result.maxIdle = max(maxIdle, 0)
+  result.maxIdleShards = max(maxIdleShards, 0)
+  result.chainBudgetBytes = chainBudgetBytes
   result.busyRetryBudget = max(busyRetryBudget, 1)
 
 proc ownsThisProcess*(p: SetPool): bool =
@@ -514,12 +530,14 @@ proc acquire*(p: SetPool; runId: string): SetLease =
   # non-atomic counters, is precisely the race `SetPoolObj` documents.
   var dir, appId: string
   var cap0, arena0: int
+  var chainBudget: uint64
   withLock p.lock:
     dir = p.dir
     appId = p.appId
     cap0 = p.shard0Cap
     arena0 = p.shard0ArenaCap
-  var h = startHost(dir, runId, appId, cap0, arena0)
+    chainBudget = p.chainBudgetBytes
+  var h = startHost(dir, runId, appId, cap0, arena0, chainBudget)
   if not h.available:
     return refusedLease(prCreateFailed)
   withLock p.lock:
@@ -566,11 +584,15 @@ proc release*(l: var SetLease) =
   l.host.markConsumerGone()
   var pc = PooledChain(genAtRelease: l.host.generation, busyRefusals: 0)
   pc.host = move(l.host)
+  # Counted outside the lock: it reads the chain's own header, not the pool.
+  let shards = pc.host.shardCount()
   withLock p.lock:
     inc p.stats.releases
     dec p.leasedNow
     if p.closed:
       p.retireLocked(pc, rrPoolClosed)
+    elif p.maxIdleShards > 0 and shards > p.maxIdleShards:
+      p.retireLocked(pc, rrGrown)
     elif p.idle.len >= p.maxIdle:
       p.retireLocked(pc, rrIdleOverflow)
     else:
