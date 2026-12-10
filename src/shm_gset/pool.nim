@@ -148,15 +148,29 @@
 ## which is alive by construction — so a retired chain that was merely unmapped
 ## would sit on disk for the whole life of the host. That is the 61 GiB failure
 ## in miniature. Unlinking is safe even for a chain retired while a producer is
-## still attached: `release` marks the consumer gone before the chain ever
-## becomes retirable, so `emit` fast-fails with `emConsumerGone` and no pooled
-## chain can accept an insert (or therefore grow a new shard file) while it is
-## condemned; a producer that still holds a mapping keeps a valid one by POSIX
-## inode refcounting and reads bytes nobody will ever attribute to anything.
-## (That "release marks the consumer gone first" premise is not taken on trust:
-## `release_marks_the_consumer_gone_for_a_late_producer` asserts it against a
-## real producer still attached across the release, including that the condemned
-## chain cannot link a new shard file.)
+## still attached, and it takes two mechanisms, not one:
+##
+## - `release` marks the consumer gone before the chain ever becomes retirable,
+##   so an `emit` that STARTS after it fast-fails with `emConsumerGone`. That is
+##   asserted against a real producer still attached across the release, in
+##   `release_marks_the_consumer_gone_for_a_late_producer` and
+##   `a producer that emits after a retiring release links no shard`.
+## - That check runs once, at the start of `emit`, so it does not fence an
+##   insert already past it, which may be about to grow the chain. Linking a
+##   shard and retiring a chain are therefore SERIALIZED under the chain lock
+##   (`lockChain`: an advisory lock on a descriptor of shard0, which a process's
+##   death releases). A producer re-reads, inside that lock, that the chain is
+##   not retired before it links; `retireLocked` marks the chain retired and
+##   then unlinks inside the same lock. So a shard is either linked before the
+##   unlink walk, which then removes it, or not linked at all. Asserted in
+##   `a producer that is growing the chain when it is retired leaves no shard`
+##   (a real producer parked before the lock across the release: it links
+##   nothing) and `retirement waits for a producer that is linking a shard,
+##   then removes it` (parked inside the lock: the release waits for the link,
+##   then unlinks the new shard with the rest).
+##
+## A producer that still holds a mapping keeps a valid one by POSIX inode
+## refcounting and reads bytes nobody will ever attribute to anything.
 ##
 ## ===========================================================================
 ## SHUTDOWN, AND WHAT EACH HALF OF IT GUARANTEES
@@ -425,9 +439,20 @@ proc retireLocked(p: SetPool; pc: var PooledChain; why: RetireReason) =
   ## momentarily in neither the idle list nor a lease — which is exactly the
   ## "leaked segment" state `ChainAccounting` forbids in the TLA+ model — and
   ## the cost is a handful of syscalls, not I/O proportional to anything.
+  ##
+  ## The mark and the unlink walk run under the CHAIN LOCK (`lockChain`), the
+  ## same lock a producer holds while it re-reads the mark and links a new
+  ## shard. A producer that is part-way through growing the chain therefore
+  ## either linked before this walk, which then removes its shard with the
+  ## rest, or finds the chain retired and links nothing. Without the lock a
+  ## shard linked just behind the walk would stay on disk for the life of the
+  ## host, since the reaper never collects a chain whose owner is alive.
   let path0 = pc.host.path0
+  let lk = lockChain(path0)
+  pc.host.markRetired()     # no producer links a shard from here on
   pc.host.finish()          # mark the consumer gone, then unmap
   unlinkChain(path0)        # ...and do NOT wait for a reaper that cannot fire
+  unlockChain(lk)
   inc p.stats.retired[why]
   var keep: seq[string]
   for c in p.created:

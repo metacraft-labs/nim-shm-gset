@@ -495,6 +495,13 @@ then unlinks inside the same exclusion. So a shard is either linked before
 retirement's unlink, which then removes it, or not linked at all; a producer
 that dies mid-growth leaves either no new file or a linked one that retirement
 removes. This is what makes retirement's unlink safe under an attached producer.
+The exclusion is an advisory lock (`flock`, `LockFileEx` on Win32) on a
+descriptor of shard0, and the mark is a flag in shard0's header. Both orders are
+asserted with a real producer thread held by the schedule hook across a
+retiring release: parked before the lock, it links nothing (`a producer that is
+growing the chain when it is retired leaves no shard`); parked inside it, the
+release waits and then removes the new shard (`retirement waits for a producer
+that is linking a shard, then removes it`).
 
 **`SetPool` is a `ptr`, not a `ref`, and that is load-bearing.** ORC's reference
 counts are atomic only under `-d:gcAtomicArc`, so handing a `ref` to N host

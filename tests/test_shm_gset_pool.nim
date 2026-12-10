@@ -54,6 +54,15 @@
 ##     the segment's: `allocShared0` memory has no destructor, so a seq whose
 ##     payload is merely truncated is orphaned (valgrind: 136 bytes definitely
 ##     lost, per pool).
+##
+## And retirement against a producer that is already growing the chain:
+## `a producer that is growing the chain when it is retired leaves no shard`
+## parks a real producer thread at `spBeforeShardLink`, past `emit`'s liveness
+## check, across a release that retires the chain. Before linking and retiring
+## were serialized under the chain lock, the parked producer linked `shard1`
+## after the unlink walk and the file stayed on disk; its control,
+## `a producer that emits after a retiring release links no shard`, starts the
+## emit after the release instead.
 
 import std/[atomics, locks, os, osproc, sets, strutils, unittest]
 import shm_gset
@@ -1094,6 +1103,170 @@ suite "a producer that attaches after a reset":
     # The attribution claim: nothing A's process emits is in B's set.
     checkFixed("from-a" notin unionOfLease(b))
     b.release()
+    check p.close() == 0
+
+# ---------------------------------------------------------------------------
+# 9. retirement vs a producer that is ALREADY growing the chain
+# ---------------------------------------------------------------------------
+#
+# `emit` tests the consumer's liveness once, at its start. An insert already
+# past that test can be about to link a new shard when the action ends and the
+# pool retires the chain. Retirement unlinks the chain's files and forgets the
+# chain, and the reaper never collects a file whose owner pid (the pool's
+# process) is alive, so a shard linked behind the unlink stays on disk for the
+# life of the host. The producer here runs on its own thread and is paused by
+# the schedule hook at `spBeforeShardLink`, after its file is initialised and
+# before the link.
+
+var gGrowPausePoint: Atomic[int] # ord(SchedulePoint) the producer parks at
+var gGrowPaused: Atomic[int]     # the producer reached that point
+var gGrowGo: Atomic[int]         # the main thread lets it continue
+var gGrowStatus: Atomic[int]     # ord(EmitStatus) of the emit that grew, + 1
+var gGrowAttachFailed: Atomic[int]
+var gReleaserStarted: Atomic[int]
+
+proc pauseAtFirstShardLink(point: SchedulePoint) {.gcsafe, raises: [].} =
+  if ord(point) == gGrowPausePoint.load(moAcquire) and
+      gGrowPaused.load(moAcquire) == 0:
+    gGrowPaused.store(1, moRelease)
+    while gGrowGo.load(moAcquire) == 0: yieldThread()
+
+proc growingProducer(path0: string) {.thread.} =
+  ## Attach, then emit distinct elements until one of them grows the chain. The
+  ## hook parks that emit at the link; it finishes once the main thread says go.
+  {.cast(gcsafe).}:
+    var pr = attachProducer(path0)
+    if not pr.available:
+      gGrowAttachFailed.store(1, moRelease)
+      gGrowPaused.store(1, moRelease)
+      return
+    setScheduleHook(pauseAtFirstShardLink)
+    var j = 0
+    while gGrowPaused.load(moAcquire) == 0 and j < 100_000:
+      let st = pr.emit(bytesOf("grow/path/to/file-" & $j & ".h"))
+      if gGrowPaused.load(moAcquire) != 0:
+        gGrowStatus.store(ord(st) + 1, moRelease)
+      elif st notin {emInserted, emExists}:
+        break
+      inc j
+    setScheduleHook(nil)
+    pr.detach()
+    if gGrowPaused.load(moAcquire) == 0:
+      gGrowPaused.store(1, moRelease)     # never grew: let the main thread see it
+
+proc releaser(l: ptr SetLease) {.thread.} =
+  {.cast(gcsafe).}:
+    gReleaserStarted.store(1, moRelease)
+    l[].release()
+
+proc resetGrowth(point: SchedulePoint) =
+  gGrowPausePoint.store(ord(point)); gGrowPaused.store(0); gGrowGo.store(0)
+  gGrowStatus.store(0); gGrowAttachFailed.store(0); gReleaserStarted.store(0)
+
+proc chainFilesLeft(dir, path0: string): seq[string] =
+  ## Every file in `dir` that belongs to the chain anchored at `path0`: its
+  ## shards and any temp file a grower made for it.
+  let stem = extractFilename(path0)[0 ..< extractFilename(path0).len -
+    ".shard0".len]
+  for _, p in walkDir(dir):
+    if extractFilename(p).startsWith(stem & "."): result.add extractFilename(p)
+
+proc chainShardsLeft(dir, path0: string): seq[string] =
+  for f in chainFilesLeft(dir, path0):
+    if ".shardtmp." notin f: result.add f
+
+suite "retirement against a producer that is growing the chain":
+
+  test "a producer that emits after a retiring release links no shard":
+    # CONTROL: the emit starts after the release, so `emit`'s own liveness test
+    # turns it away and the retired chain leaves nothing behind.
+    let dir = freshDir("retire-late-emit")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    var pr = attachProducer(anchor)
+    check pr.available
+    check pr.emit(bytesOf("during/the/action.h")) == emInserted
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    l.release()                                 # maxIdle = 0: this retires
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    check chainFilesLeft(dir, anchor).len == 0
+    for j in 0 ..< 64:                          # enough to grow a live chain
+      check pr.emit(bytesOf("after/" & $j & ".h")) == emConsumerGone
+    pr.detach()
+    check chainFilesLeft(dir, anchor).len == 0  # PRIMARY ASSERTION
+    check p.close() == 0
+
+  test "a producer that is growing the chain when it is retired leaves no shard":
+    let dir = freshDir("retire-mid-growth")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    resetGrowth(spBeforeShardLink)
+    var th: Thread[string]
+    createThread(th, growingProducer, anchor)
+    while gGrowPaused.load(moAcquire) == 0: yieldThread()
+    # Fixture: the producer attached and is parked at the link, its emit past
+    # the liveness test, with the chain still one shard long.
+    check gGrowAttachFailed.load(moAcquire) == 0
+    check l.shardCount == 1
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    l.release()                                 # maxIdle = 0: this retires
+    # Fixture: the chain was retired and its shard files unlinked. The grower's
+    # temp file is still there; it is not a shard.
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    check chainShardsLeft(dir, anchor).len == 0
+    gGrowGo.store(1, moRelease)                 # the producer links now
+    joinThread(th)
+    # Fixture: the parked emit returned (its element went into shard0 or the
+    # growth was refused).
+    check gGrowStatus.load(moAcquire) != 0
+    let left = chainFilesLeft(dir, anchor)
+    if left.len > 0: echo "    [left on disk] ", left
+    check left.len == 0                         # PRIMARY ASSERTION: the
+                                                # parked link was refused, or
+                                                # landed before the unlink walk
+    check p.close() == 0
+
+  test "retirement waits for a producer that is linking a shard, then removes it":
+    # The other order: the producer already holds the chain lock, has re-read
+    # the chain as not retired, and is about to link. Retirement must wait for
+    # the link and then remove the new shard with the rest; unlinking without
+    # the lock would walk the chain before the link and miss it.
+    let dir = freshDir("retire-during-link")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    resetGrowth(spChainLockedBeforeLink)
+    var th: Thread[string]
+    createThread(th, growingProducer, anchor)
+    while gGrowPaused.load(moAcquire) == 0: yieldThread()
+    check gGrowAttachFailed.load(moAcquire) == 0
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    var rel: Thread[ptr SetLease]
+    createThread(rel, releaser, addr l)         # maxIdle = 0: this retires
+    while gReleaserStarted.load(moAcquire) == 0: yieldThread()
+    sleep(200)
+    # Fixture: the retiring release is held off by the producer's lock, so the
+    # anchor is still on disk while the producer is parked inside it.
+    check fileExists(anchor)
+    gGrowGo.store(1, moRelease)                 # the producer links now
+    joinThread(th)
+    joinThread(rel)
+    check gGrowStatus.load(moAcquire) != 0
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    let left = chainFilesLeft(dir, anchor)
+    if left.len > 0: echo "    [left on disk] ", left
+    check left.len == 0                         # PRIMARY ASSERTION
     check p.close() == 0
 
 reportExpectedFailures()
