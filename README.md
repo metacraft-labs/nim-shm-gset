@@ -175,8 +175,9 @@ producer then fills: its insert returns `isInserted`, and the element is in
 neither the walk nor any loss counter. So the union that is evidence is taken
 by one operation, `collectFinal(bound)`, in three steps:
 
-1. **Close admission.** Mark the consumer gone, so that every insert that
-   starts afterwards fails with `emConsumerGone` instead of succeeding.
+1. **Close admission.** Mark the consumer gone, so that every `emit` or
+   `emitNoGrow` that starts afterwards fails with `emConsumerGone` instead of
+   succeeding.
 2. **Drain.** Wait, up to `bound`, until no insert that started before the
    close is still in flight: the producer registry shows no live producer and
    the chain's count of inserts in flight, which every insert raises before its
@@ -187,8 +188,24 @@ by one operation, `collectFinal(bound)`, in three steps:
 If the drain does not finish within `bound` (a producer that is still alive,
 or one the registry does not track), step 3 still runs and returns
 `complete = false`: the caller reports the evidence as incomplete
-(`mcIncomplete`), never as final. An insert that returned `isInserted` is
-therefore in a complete result, and an incomplete result says so.
+(`mcIncomplete`), never as final. An `emit` or `emitNoGrow` that returned
+`emInserted` is therefore in a complete result, and an incomplete result says
+so.
+
+Admission is checked by the producer, after it has raised the in-flight count:
+`emit` and `emitNoGrow` (and, on the core API, `insertIfConsumerAlive` and
+`insertNoGrowIfConsumerAlive`) raise the count, then read the consumer's
+liveness token, and refuse with `emConsumerGone` if the consumer is gone.
+`collectFinal` marks the consumer gone, then reads the count. Both pairs are
+`seq_cst`, so at least one side sees the other: either the insert is refused,
+or the drain sees it in flight and waits for it. The plain core `insert` and
+`insertNoGrow` do not check admission, so they are not refused after the close,
+but they are counted in flight like the others. The count is a word in shard0's
+header, stamped with the chain's generation, so an insert that dies in flight
+holds only its own action's drain (until the bound), never the next action's.
+`collectFinal` is the consumer's call: from a handle that is not the consumer,
+or one that is no longer available, it changes nothing and returns an empty
+result with `complete = false`.
 
 ## Reset and recycling
 
@@ -400,8 +417,9 @@ and a test can only observe the states the implementation lets it reach. The
 model found the hole because it explores the interleaving where a producer
 attaches AFTER the check and BEFORE the commit — a window a few instructions
 wide that no functional test would ever have hit, and whose consequence is not a
-crash but a silently wrong dependency set. The seal, the one `seq_cst` pair in
-the library, exists because of a TLC counterexample, not because of a red test.
+crash but a silently wrong dependency set. The seal, the first `seq_cst` pair
+in the library (the second closes admission for the final union), exists
+because of a TLC counterexample, not because of a red test.
 
 ### Ordering and the atomic commit point
 
@@ -524,12 +542,13 @@ there before use), and the TSAN run is wired into `just test-sanitizers`.
 **Who owns a pooled chain.** A pooled chain is owned, for its whole life, by the
 process that CREATED it, which is always the pool's own process: the pool
 creates every chain it manages and never adopts a foreign `SetHost`, and it is
-not fork-inheritable — `acquire`, `release`, `close` and `destroySetPool`, which
-is **every entry point that mutates anything**, all refuse from any other
-process. There are four, not three: `destroySetPool` was for one round the only
-unguarded one, and since it is the only call that unlinks *unconditionally* that
-made it the most destructive entry point in the module. They refuse in four
-different ways, because they have four different channels to report on:
+not fork-inheritable — `acquire`, `release`, `close`, `destroySetPool` and the
+lease's `collectFinal`, which is **every entry point that mutates anything**,
+all refuse from any other process. There are five: `destroySetPool` was for one
+round the only unguarded one, and since it is the only call that unlinks
+*unconditionally* that made it the most destructive entry point in the module;
+`collectFinal` closes the chain's admission. They refuse in five different
+ways, because they have five different channels to report on:
 
 | call | from a foreign process |
 |---|---|
@@ -537,6 +556,7 @@ different ways, because they have four different channels to report on:
 | `release` | **silent no-op** — it returns `void` and a `SetLease` has no error channel, so the child cannot learn it did nothing. The lease is marked spent and the chain is left alone. |
 | `close` | returns **-1**, distinct from the 0-or-more outstanding-lease count it returns in the owning process, and unlinks nothing. |
 | `destroySetPool` | does **nothing at all** — no close, no sweep, no unlink, no `deinitLock`, no free — and leaves `p` **non-nil**. That is the channel: a destroy in the owning process nils `p`, so `p != nil` after the call is exactly "this process was refused". |
+| `collectFinal` (lease) | closes nothing and returns an **empty** union with `complete = false`, the result's own "not evidence" channel. The parent's producers keep inserting. |
 
 A fork child may not free even its own copy-on-write copy of the pool struct,
 and that was decided rather than allowed. The memory is process-local, so
@@ -546,10 +566,10 @@ three things: `deinitLock` is `pthread_mutex_destroy`, which is undefined on the
 LOCKED mutex a fork from a multi-threaded host can hand the child; nilling `p`
 downgrades the child's next `acquire` from `prForeignProcess` to the misleading
 `prClosed`; and a dangling pointer copy is a worse outcome than a live one. All
-four guards sit **before** the first `withLock` for the same fork-from-a-
+five guards sit **before** the first `withLock` for the same fork-from-a-
 multi-threaded-host reason: a child that reached a `withLock` at all could
 deadlock on a mutex copied in the locked state. That is a statement about those
-four and not about the whole module: `stats`, `idleChains` and `leasedChains`
+five and not about the whole module: `stats`, `idleChains` and `leasedChains`
 are read-only and deliberately unguarded, and they *do* take the lock — so a
 fork child that merely inspects a pool it is forbidden to use can still block on
 it. Read-only, so outside the ownership rule; inside the deadlock hazard, so

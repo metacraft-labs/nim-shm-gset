@@ -10,13 +10,16 @@
 ## the element, and works from inside a real signal handler. Every check
 ## asserts.
 
-import std/[os, sets, strutils, unittest]
+import std/[monotimes, os, sets, strutils, times, unittest]
 import shm_gset/transport
-from shm_gset import hashKey
+from shm_gset import SchedulePoint, setScheduleHook
 import ./xproc
-import ./expected_failure
 when defined(posix):
   import std/posix
+
+when not defined(shmGSetScheduleHooks):
+  {.error: "build this file with -d:shmGSetScheduleHooks: the final-union " &
+    "cases pause an admitted emit through the schedule hooks".}
 
 var tmpCtr = 0
 proc freshDir(tag: string): string = freshTestDir("shmgset-xport", tag, tmpCtr)
@@ -53,6 +56,38 @@ proc stormProducer(args: seq[string]) =
   exitChild(0)
 
 registerChildRole("stormProducer", stormProducer)
+
+# A producer handle the CHILD inherits across `fork` and never re-attaches, so
+# the chain's registry has no entry for the child (see the final-union suite).
+var gInherited: SetProducer
+var gPausedFile: string
+var gReleaseWaitFile: string
+var gChildPaused: bool
+
+proc pauseUntilReleased(p: SchedulePoint) {.gcsafe, raises: [].} =
+  ## Once, at the slot claim: say so, then wait (up to 10 s) for the release.
+  if p == spBeforeSlotCas and not gChildPaused:
+    gChildPaused = true
+    {.cast(gcsafe).}:
+      try:
+        writeFile(gPausedFile, "")
+        var waited = 0
+        while not fileExists(gReleaseWaitFile) and waited < 10_000:
+          sleep(1); inc waited
+      except CatchableError:
+        discard
+
+proc inheritedInFlightEmit(args: seq[string]) =
+  ## POSIX fork only: emit `args[2]` through the INHERITED handle, paused before
+  ## its slot claim until `args[1]` appears; 0 when it returned emInserted.
+  gPausedFile = args[0]
+  gReleaseWaitFile = args[1]
+  setScheduleHook(pauseUntilReleased)
+  let st = gInherited.emit(bytesOf(args[2]))
+  setScheduleHook(nil)
+  exitChild(if st == emInserted: 0 else: 10 + ord(st))
+
+registerChildRole("inheritedInFlightEmit", inheritedInFlightEmit)
 xprocChildEntry()
 
 suite "transport interface (design spec §5)":
@@ -287,45 +322,73 @@ suite "emitNoGrow: the async-signal-safe, never-growing emit":
 
 # --- the final union and a producer that is still attached (LF-1) -----------
 #
-# The documented host order is: read the union with `items`, then `finish`
-# (mark the consumer gone, unmap). Nothing closes admission before the read, so
-# a producer that is still attached can publish into a slot the walk has
-# already passed. Its `emit` returns `emInserted`, the element is in the chain,
-# and it is in no union and no counter. LF-1 allows an element to be missing
-# from the union only with an explicit loss marker; the one the read side has
-# is `growthFailures`, which a consumer reads AFTER the union.
+# A walk of `items` is not the final union while a producer is still attached:
+# the producer can publish into a slot the walk has already passed, its `emit`
+# returns `emInserted`, and the element is in no union and in no counter. LF-1
+# allows an element to be missing from the union only with an explicit loss
+# marker. So the host takes the union that is evidence with `collectFinal`:
+# close admission, drain (no live producer in the registry, no insert in
+# flight), then walk; `complete = false` when the drain did not finish within
+# its bound, and the caller grades that evidence incomplete.
 #
-# The walk is paused without a seam: `items` is an iterator, so the consumer's
-# loop body runs between two slots of the walk. The producer is in-process,
-# because the property is about the chain (the same convention as the pool
-# suite); the insert path is the shipped one.
+# The race is driven deterministically through the schedule hooks (this file is
+# built with `-d:shmGSetScheduleHooks`): an `emit` is paused after it was
+# admitted and before it publishes, and the consumer takes the final union
+# while it is paused. The producer is in-process where the property is about
+# the chain (the same convention as the pool suite), and a forked child where
+# it is about a producer the registry does not show.
 
 const
   lateCap = 1024
   lateDeps = 100
+  late = "late/dep"
 
-proc homeSlot(e: string): int =
-  int(hashKey(IdentityKey, bytesOf(e)) and uint64(lateCap - 1))
-
-proc lateElementBelow(deps: openArray[string]): string =
-  ## An element whose home slot is below every slot the `deps` occupy, so once
-  ## a walk has yielded all of them it has passed the slot this one lands in.
-  var lowest = lateCap
-  for d in deps: lowest = min(lowest, homeSlot(d))
-  doAssert lowest > 0, "fixture: the deps occupy slot 0"
-  for i in 0 ..< 1_000_000:
-    let e = "late/dep-" & $i
-    if homeSlot(e) < lowest: return e
-  doAssert false, "fixture: no element hashes below slot " & $lowest
+let drainBound = initDuration(milliseconds = 200)
 
 proc depNames(): seq[string] =
   for j in 0 ..< lateDeps: result.add "edge/dep-" & $j
 
+proc namesOf(u: FinalUnion): HashSet[string] =
+  for e in u.elements: result.incl strOf(e)
+
+# The consumer side of the in-process race, run from inside the producer's
+# paused `emit` by the thread's schedule hook.
+var gFinalHost: ptr SetHost
+var gFinalUnion: FinalUnion
+var gFinalTaken: bool
+
+proc finalUnionAtSlotClaim(p: SchedulePoint) {.gcsafe, raises: [].} =
+  ## Once, at the paused insert's slot claim: take the final union. The emit
+  ## was admitted while the consumer was alive and is counted in flight; its
+  ## record is written and not yet published.
+  if p == spBeforeSlotCas and not gFinalTaken:
+    gFinalTaken = true
+    {.cast(gcsafe).}:
+      try:
+        gFinalUnion = gFinalHost[].collectFinal(drainBound)
+      except CatchableError:
+        discard
+
+# The parent side of the cross-process case: the drain releases the paused
+# child the first time it has to wait.
+var gReleaseFile: string
+var gDrainPolled: bool
+
+proc releaseChildOnDrainPoll(p: SchedulePoint) {.gcsafe, raises: [].} =
+  if p == spFinalDrainPoll and not gDrainPolled:
+    gDrainPolled = true
+    {.cast(gcsafe).}:
+      try:
+        writeFile(gReleaseFile, "")
+      except CatchableError:
+        discard
+
 suite "the final union and a producer that is still attached (LF-1)":
   test "an element emitted before the final read is in the union":
-    # CONTROL: the same chain, elements and late element, emitted before the
-    # walk starts. It is collected, so the case below fails for the timing,
-    # not for the element or the fixture.
+    # CONTROL: the same chain and elements, every one emitted and the producer
+    # detached before the consumer takes the final union. The drain finishes,
+    # so the union is complete and holds all of them: the case below fails for
+    # the timing, not for the element or the fixture.
     let dir = freshDir("final-union-before")
     defer: removeDir(dir)
     var host = startHost(dir, "edge", shard0Cap = lateCap)
@@ -334,17 +397,24 @@ suite "the final union and a producer that is still attached (LF-1)":
     check pr.available
     let deps = depNames()
     for d in deps: check pr.emit(bytesOf(d)) == emInserted
-    let late = lateElementBelow(deps)
     check pr.emit(bytesOf(late)) == emInserted
-    var got = initHashSet[string]()
-    for e in host.items: got.incl strOf(e)
+    pr.detach()
+    let final = host.collectFinal(drainBound)
+    check final.complete
+    let got = namesOf(final)
     check late in got
     check got.len == lateDeps + 1
     check host.growthFailures() == 0'u64
-    pr.detach()
     host.finish()
 
-  expectedFailure "an insert that succeeds while the final union is read is in it or marks it incomplete":
+  test "an insert that succeeds while the final union is read is in it or marks it incomplete":
+    # The producer is still attached. Its emit of `late` is admitted while the
+    # consumer is alive and paused just before it publishes; the consumer takes
+    # the final union inside that pause, and then the emit publishes and
+    # returns `emInserted`. Reading first and closing admission afterwards (a
+    # bare `items` walk, then `finish`) returns a union without the element and
+    # nothing that marks it incomplete. So does closing admission first and
+    # reading without waiting, because this emit was admitted before the close.
     let dir = freshDir("final-union-during")
     defer: removeDir(dir)
     var host = startHost(dir, "edge", shard0Cap = lateCap)
@@ -353,28 +423,102 @@ suite "the final union and a producer that is still attached (LF-1)":
     check pr.available
     let deps = depNames()
     for d in deps: check pr.emit(bytesOf(d)) == emInserted
-    let late = lateElementBelow(deps)
-    var got = initHashSet[string]()
-    var yielded = 0
-    var lateStatus = emUnavailable
-    for e in host.items:
-      got.incl strOf(e)
-      inc yielded
-      if yielded == lateDeps:
-        # The walk has yielded every element, so it is past every slot they
-        # occupy, and the late element's home slot is below all of them.
-        lateStatus = pr.emit(bytesOf(late))
-    # Fixture: the producer was admitted, and the element really is in the
-    # chain (a second walk, after the first ended, sees it).
+    gFinalHost = addr host
+    gFinalTaken = false
+    gFinalUnion = FinalUnion()
+    setScheduleHook(finalUnionAtSlotClaim)
+    let lateStatus = pr.emit(bytesOf(late))
+    setScheduleHook(nil)
+    # Fixture: the union was taken inside the emit, the emit was admitted, and
+    # the element really is in the chain (a walk after the emit sees it).
+    check gFinalTaken
     check lateStatus == emInserted
-    check yielded >= lateDeps
     var again = initHashSet[string]()
     for e in host.items: again.incl strOf(e)
     check late in again
+    let got = namesOf(gFinalUnion)
+    check (toHashSet(deps) - got).len == 0
     # LF-1: an element whose emit returned emInserted is in the union, or the
     # union is marked incomplete.
-    checkFixed(late in got or host.growthFailures() > 0'u64)
+    check(late in got or not gFinalUnion.complete)
+    # Admission stays closed: an emit that starts now is refused.
+    check pr.emit(bytesOf("after/the/final/union")) == emConsumerGone
     pr.detach()
     host.finish()
 
-reportExpectedFailures()
+  test "a producer still attached when the bound runs out leaves the union marked incomplete":
+    # DRAIN TIMEOUT. Nothing is in flight, but the producer never detaches (a
+    # descendant that outlives its tree), so the registry shows it alive for
+    # the whole bound. The union still comes back, with every element, and it
+    # says it is incomplete. Once the producer has gone the same call is
+    # complete.
+    let dir = freshDir("final-union-timeout")
+    defer: removeDir(dir)
+    var host = startHost(dir, "edge", shard0Cap = lateCap)
+    check host.available
+    var pr = attachProducer(host.path0)
+    check pr.available
+    let deps = depNames()
+    for d in deps: check pr.emit(bytesOf(d)) == emInserted
+    let t0 = getMonoTime()
+    let final = host.collectFinal(drainBound)
+    let waited = getMonoTime() - t0
+    check not final.complete
+    check waited >= drainBound
+    check namesOf(final) == toHashSet(deps)
+    # Admission is closed on both emit paths, and the producer is still there.
+    check pr.emit(bytesOf("after/the/bound")) == emConsumerGone
+    check pr.emitNoGrow(bytesOf("after/the/bound/no-grow")) == emConsumerGone
+    check host.attachedProducers == 1
+    pr.detach()
+    let again = host.collectFinal(drainBound)
+    check again.complete
+    check namesOf(again) == toHashSet(deps)
+    host.finish()
+
+  when not defined(posix):
+    notApplicableHere("an insert in flight from a producer the registry does not show is waited for",
+      "the producer is a forked child emitting through the handle it " &
+      "INHERITED, so the registry has no entry for it and only the chain's " &
+      "in-flight count shows its insert. A spawned Windows child shares no " &
+      "handle with its parent and must attach, which registers it; the drain " &
+      "then waits on the registry, which the timeout case covers.")
+  else:
+    test "an insert in flight from a producer the registry does not show is waited for":
+      # The registry shows no live producer: the parent detached, and the
+      # forked child never attached (it emits through the handle it
+      # inherited). The child's emit is admitted and paused before it
+      # publishes, so only the in-flight count can hold the drain. The drain
+      # releases the child the first time it waits, and must then see the
+      # element. A drain that read only the registry would take the union at
+      # once, call it complete, and miss the element the child publishes after.
+      let dir = freshDir("final-union-inflight")
+      defer: removeDir(dir)
+      var host = startHost(dir, "edge", shard0Cap = lateCap)
+      check host.available
+      gInherited = attachProducer(host.path0)
+      check gInherited.available
+      let deps = depNames()
+      for d in deps: check gInherited.emit(bytesOf(d)) == emInserted
+      let paused = dir / "child-paused"
+      let release = dir / "child-release"
+      var kid = startChild("inheritedInFlightEmit", paused, release, late)
+      var waitedMs = 0
+      while not fileExists(paused) and waitedMs < 10_000:
+        sleep(1); inc waitedMs
+      check fileExists(paused)              # the child is inside its emit
+      gInherited.detach()
+      check host.attachedProducers == 0     # nobody in the registry
+      gReleaseFile = release
+      gDrainPolled = false
+      setScheduleHook(releaseChildOnDrainPoll)
+      let final = host.collectFinal(initDuration(seconds = 10))
+      setScheduleHook(nil)
+      check waitChild(kid) == 0             # its emit returned emInserted
+      check gDrainPolled                    # the drain had to wait for it
+      check final.complete
+      check late in namesOf(final)
+      check namesOf(final).len == lateDeps + 1
+      host.finish()
+
+reportNotApplicable()

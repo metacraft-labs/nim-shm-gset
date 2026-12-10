@@ -47,7 +47,10 @@ task test, "Build + run the nim-shm-gset test suite":
   # unions EXACTLY) and the LF-2 fail-fast gates (`emUnavailable` when the set
   # cannot be attached, `emOversize` past the cap). These are REQUIRED
   # lossless-capture gates and were reachable from the Justfile only.
-  exec "nim c -r " & testFlags & " tests/test_shm_gset_transport.nim"
+  # `-d:shmGSetScheduleHooks` is REQUIRED: the final-union cases pause an
+  # admitted emit through the schedule hooks, and the file refuses to compile
+  # without the flag rather than run weaker. Must stay in step with the Justfile.
+  exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_shm_gset_transport.nim"
   exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_generation_publisher.nim"
   exec "nim c -r " & testFlags & " tests/test_producer_policy_word.nim"
   # LF-5 (oversize is not loss): an element larger than a shard's arena is

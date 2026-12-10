@@ -37,9 +37,10 @@
 ## recorded (`pooled_chain_owner_is_the_pool_process`,
 ## `a_fork_child_cannot_touch_the_parents_pooled_chain` and
 ## `a_fork_child_cannot_destroy_the_parents_pool` — one per guarded entry point:
-## the first two cover `acquire` / `release` / `close`, the last covers
-## `destroySetPool`, which was untested and therefore shipped unguarded for a
-## round), and the three `ResetStatus` refusal policies the campaign specified.
+## the first two cover `acquire` / `release` / `close` and the lease's
+## `collectFinal`, the last covers `destroySetPool`, which was untested and
+## therefore shipped unguarded for a round), and the three `ResetStatus`
+## refusal policies the campaign specified.
 ##
 ## And three properties that were ASSERTED IN PROSE before they were tested —
 ## each added after a mutation of the shipped code reddened nothing:
@@ -64,7 +65,7 @@
 ## `a producer that emits after a retiring release links no shard`, starts the
 ## emit after the release instead.
 
-import std/[atomics, locks, os, osproc, sets, strutils, unittest]
+import std/[atomics, locks, os, osproc, sets, strutils, times, unittest]
 import shm_gset
 import shm_gset/transport
 import shm_gset/platform
@@ -577,7 +578,9 @@ suite "a pooled chain is owned by the POOL's process":
       # inherited lease would `markConsumerGone` on a chain the PARENT is still
       # serving an action with — and every producer of that action would begin
       # fast-failing with `emConsumerGone`: unmonitored, and silently. A child
-      # that "acquired" would reset the parent's live chain out from under it.
+      # that took the lease's final union would close admission the same way,
+      # and a child that "acquired" would reset the parent's live chain out
+      # from under it.
       let dir = freshDir("forkpool")
       defer: removeDir(dir)
       var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048)
@@ -593,9 +596,14 @@ suite "a pooled chain is owned by the POOL's process":
         var inherited = p.acquire("child-run")
         let acquireRefused = (not inherited.available) and
           inherited.refusal == prForeignProcess
+        # Refused: an empty union that says it is incomplete, and admission
+        # on the parent's chain left open.
+        let final = l.collectFinal(initDuration(milliseconds = 50))
+        let finalRefused = (not final.complete) and final.elements.len == 0
         l.release()                                 # must be a no-op here
         let closeRefused = p.close() < 0
-        quitChild(if acquireRefused and closeRefused: cint(0) else: cint(6))
+        quitChild(if acquireRefused and finalRefused and closeRefused: cint(0)
+                  else: cint(6))
       check child > 0
       var st: cint
       check waitpid(child, st, 0) == child
@@ -925,6 +933,101 @@ suite "release ends the action for its producers":
     var seen = unionOfLease(l2)
     check "after/the/action.h" notin seen
     check "during/the/action.h" notin seen
+    l2.release()
+    check p.close() == 0
+    check shardFileCount(dir) == 0
+
+# ---------------------------------------------------------------------------
+# 6b. the lease's final union
+# ---------------------------------------------------------------------------
+#
+# The action's evidence is the lease's `collectFinal`: close admission, drain
+# (no live producer in the registry, no insert in flight) for up to the bound,
+# then walk every shard once. The race the transport suite drives for the bare
+# host is driven here through a lease: an emit admitted while the consumer is
+# alive is paused before it publishes (the schedule hooks this file is built
+# with), and the lease's final union is taken inside that pause.
+
+let leaseDrainBound = initDuration(milliseconds = 200)
+
+var gFinalLease: ptr SetLease
+var gLeaseFinal: FinalUnion
+var gLeaseFinalTaken: bool
+
+proc leaseFinalAtSlotClaim(p: SchedulePoint) {.gcsafe, raises: [].} =
+  ## Once, at the paused insert's slot claim: take the lease's final union.
+  if p == spBeforeSlotCas and not gLeaseFinalTaken:
+    gLeaseFinalTaken = true
+    {.cast(gcsafe).}:
+      try:
+        gLeaseFinal = gFinalLease[].collectFinal(leaseDrainBound)
+      except CatchableError:
+        discard
+
+proc namesOf(u: FinalUnion): HashSet[string] =
+  result = initHashSet[string]()
+  for e in u.elements: result.incl strOf(e)
+
+suite "the lease's final union":
+
+  test "an insert that succeeds while the lease's final union is read is in it or marks it incomplete":
+    # A producer of the action is still attached. Its emit of `late` is
+    # admitted while the consumer is alive and paused just before it
+    # publishes; the lease's final union is taken inside that pause, and the
+    # emit then publishes and returns `emInserted`. The union holds the
+    # element or says it is incomplete. Once the producer has gone the same
+    # call is complete, and the chain the pool recycles admits the next
+    # action's producers again.
+    let dir = freshDir("lease-final")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 1024, shard0ArenaCap = 65536,
+      maxIdle = 2)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    var pr = attachProducer(anchor)
+    check pr.available
+    let deps = expectedSet("a0", 20)
+    for d in deps: check pr.emit(bytesOf(d)) == emInserted
+    const late = "a0/late/dep.h"
+    gFinalLease = addr l
+    gLeaseFinalTaken = false
+    gLeaseFinal = FinalUnion()
+    setScheduleHook(leaseFinalAtSlotClaim)
+    let lateStatus = pr.emit(bytesOf(late))
+    setScheduleHook(nil)
+    # Fixture: the union was taken inside the emit, the emit was admitted, and
+    # the element really is in the chain (a walk after the emit sees it).
+    check gLeaseFinalTaken
+    check lateStatus == emInserted
+    check late in unionOfLease(l)
+    let got = namesOf(gLeaseFinal)
+    check (deps - got).len == 0
+    check(late in got or not gLeaseFinal.complete)  # PRIMARY ASSERTION
+    # Admission stays closed for the rest of this action.
+    check pr.emit(bytesOf("a0/after/the/final/union.h")) == emConsumerGone
+    pr.detach()
+    let again = l.collectFinal(leaseDrainBound)
+    check again.complete
+    check namesOf(again) == deps + toHashSet([late])
+    l.release()
+    # A spent lease has no union to give, and says so.
+    let spent = l.collectFinal(leaseDrainBound)
+    check (not spent.complete)
+    check spent.elements.len == 0
+
+    # The next action recycles this chain, and its producers are admitted.
+    var l2 = p.acquire("action-1")
+    check l2.available
+    check l2.path0 == anchor                    # the same chain, recycled
+    check p.stats.recycledAcquires == 1
+    var pr2 = attachProducer(l2.path0)
+    check pr2.available
+    check pr2.emit(bytesOf("a1/dep.h")) == emInserted  # PRIMARY ASSERTION
+    pr2.detach()
+    let final2 = l2.collectFinal(leaseDrainBound)
+    check final2.complete
+    check namesOf(final2) == toHashSet(["a1/dep.h"])
     l2.release()
     check p.close() == 0
     check shardFileCount(dir) == 0

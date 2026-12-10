@@ -9,7 +9,8 @@
 ## producer and no consumer (closing the LF-2 gap where a hand-rolled host forgets
 ## to register the consumer):
 ##
-##   host:  startHost(dir, runId)  ->  path0  ->  {snapshot/items, growthFailures}
+##   host:  startHost(dir, runId)  ->  path0  ->  collectFinal(bound)
+##          (close admission, drain, union; then growthFailures)
 ##          ->  finish()   (mark-gone + detach)
 ##   prod:  attachProducer(path0)  ->  emit(blob)*  ->  detach()
 ##
@@ -17,9 +18,10 @@
 ## copies it straight into the intern arena — no codec, no heap allocation. The
 ## element key/value codec is io-mon's Layer 2/3, above this surface.
 
+import std/times
 import ../shm_gset
 export shm_gset.ShmGSet, shm_gset.IdentityKey
-export shm_gset.AttachFailure, shm_gset.ResetStatus
+export shm_gset.AttachFailure, shm_gset.ResetStatus, shm_gset.FinalUnion
 export shm_gset.ShmGSetLayoutRevision, shm_gset.shardLayoutRevision
 
 type
@@ -82,12 +84,18 @@ proc emit*[K](p: var SetProducerT[K]; blob: openArray[byte]): EmitStatus =
   ## Idempotent, non-blocking, serialization-free insert. Maps the SET's insert
   ## outcome onto the transport-agnostic `EmitStatus`. A re-observed element is a
   ## single CAS that finds it present (`emExists`), so backpressure never arises.
+  ##
+  ## Admission-checked (`insertIfConsumerAlive`): once the host has closed
+  ## admission (`collectFinal`, `markConsumerGone`, `finish`, the pool's
+  ## `release`) it returns `emConsumerGone` and publishes nothing, and an emit
+  ## admitted before the close is one `collectFinal` waits for.
   if not p.s.available: return emUnavailable
   if p.maxElementBytes > 0 and blob.len > p.maxElementBytes:
     return emOversize
-  if not p.s.consumerAlive:
-    return emConsumerGone
-  case p.s.insert(blob)
+  var gone = false
+  let st = p.s.insertIfConsumerAlive(blob, gone)
+  if gone: return emConsumerGone
+  case st
   of isInserted: emInserted
   of isExists: emExists
   of isSaturated: emSaturated
@@ -98,12 +106,18 @@ proc emitNoGrow*[K](p: var SetProducerT[K]; blob: openArray[byte]): EmitStatus =
   ## for a producer that publishes one pre-encoded element from a signal
   ## handler or with no file descriptor left. When shard0 cannot take the
   ## element, it bumps the growth-failure counter and returns `emSaturated`,
-  ## which a consumer grades incomplete exactly like a failed growth. It skips
-  ## `emit`'s consumer-liveness check: an element published after the consumer
-  ## left is harmless, and this path stays minimal.
+  ## which a consumer grades incomplete exactly like a failed growth.
+  ##
+  ## Admission-checked like `emit` (`insertNoGrowIfConsumerAlive`: atomics on
+  ## shard0's copied mapping only, so still signal-safe). An element published
+  ## after the consumer took its final union would be in no union and in no
+  ## counter, so once admission is closed this returns `emConsumerGone` too.
   if p.maxElementBytes > 0 and blob.len > p.maxElementBytes:
     return emOversize
-  case p.s.insertNoGrow(blob)
+  var gone = false
+  let st = p.s.insertNoGrowIfConsumerAlive(blob, gone)
+  if gone: return emConsumerGone
+  case st
   of isInserted: emInserted
   of isExists: emExists
   of isSaturated: emSaturated
@@ -134,8 +148,21 @@ proc runId*[K](h: SetHostT[K]): string = h.s.runId
   ## the anchor's name — is what any consumer or reaper attributes evidence to.
 
 iterator items*[K](h: var SetHostT[K]): seq[byte] =
-  ## Single-threaded merged distinct set (the depfile source of truth, §4.3.3).
+  ## Single-threaded merged distinct set. NOT the final union while a producer
+  ## may still be attached: an emit can publish into a slot this walk has
+  ## already passed. The union that is evidence is `collectFinal`'s.
   for e in h.s.items: yield e
+
+proc collectFinal*[K](h: var SetHostT[K]; bound: Duration): FinalUnion =
+  ## The final union, the depfile's source of truth: close admission (every
+  ## `emit`/`emitNoGrow` that starts afterwards returns `emConsumerGone`),
+  ## drain (wait up to `bound` until the producer registry shows no live
+  ## producer and no insert is in flight), then walk every shard once. The
+  ## elements come back either way; `complete` is false when the drain did not
+  ## finish within `bound`, and the caller then reports the evidence as
+  ## incomplete (`mcIncomplete`), never as final. Read `growthFailures` after
+  ## it, as before. `finish` follows; see `shm_gset.collectFinal`.
+  h.s.collectFinal(bound)
 
 proc snapshot*[K](h: var SetHostT[K]): seq[seq[byte]] = h.s.snapshot()
 proc growthFailures*[K](h: var SetHostT[K]): uint64 = h.s.growthFailures()
@@ -197,7 +224,8 @@ proc markRetired*[K](h: var SetHostT[K]) =
 
 proc finish*[K](h: var SetHostT[K]) =
   ## End the host lifecycle: announce the consumer is gone (so any late producer
-  ## `emit` fast-fails with `emConsumerGone`), then unmap. Terminal for THIS
+  ## `emit` fast-fails with `emConsumerGone`), then unmap. Take the evidence
+  ## with `collectFinal` BEFORE this, not with `items`. Terminal for THIS
   ## handle — but no longer terminal for the CHAIN: `reset` re-arms the liveness
   ## token, so a chain that was marked gone can still be recycled (as long as
   ## it is still mapped, i.e. `markConsumerGone` was used rather than `finish`).

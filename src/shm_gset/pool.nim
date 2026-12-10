@@ -72,15 +72,16 @@
 ## - The pool creates every chain it manages (`startHost`); it never adopts a
 ##   foreign `SetHost`. So the name-borne owner pid — the only owner identity
 ##   anything actually consults — is the pool's pid from creation to unlink.
-## - The pool is NOT fork-inheritable. `acquire`, `release`, `close` and
-##   `destroySetPool` — EVERY entry point that mutates anything — check
-##   `getpid()` against the pid that created the pool and refuse from any other
-##   process. There are FOUR of them, not three: `destroySetPool` was for one
-##   round the only unguarded one, and being the entry point that UNLINKS
-##   unconditionally that made it the most destructive call in the module. The
-##   list is written out in full here so a fifth cannot be added without
-##   noticing. Each refuses in a DIFFERENT way, because each has a different
-##   channel to report on and a caller has to know which:
+## - The pool is NOT fork-inheritable. `acquire`, `release`, `close`,
+##   `destroySetPool` and the lease's `collectFinal` — EVERY entry point that
+##   mutates anything — check `getpid()` against the pid that created the pool
+##   and refuse from any other process. There are FIVE of them: `destroySetPool`
+##   was for one round the only unguarded one, and being the entry point that
+##   UNLINKS unconditionally that made it the most destructive call in the
+##   module; `collectFinal` closes the chain's admission. The list is written
+##   out in full here so another cannot be added without noticing. Each refuses
+##   in a DIFFERENT way, because each has a different channel to report on and
+##   a caller has to know which:
 ##
 ##   | proc | refusal from a foreign process |
 ##   |---|---|
@@ -88,14 +89,15 @@
 ##   | `release` | SILENT no-op. It returns `void` and `SetLease` carries no error channel, so there is nowhere to report; the lease is marked spent and the chain is left entirely alone. A child cannot learn from the call that it did nothing. |
 ##   | `close`   | returns `-1` (distinct from the 0-or-more outstanding-lease count it returns in the owning process) and unlinks nothing. |
 ##   | `destroySetPool` | does NOTHING — no `close`, no sweep, no unlink, no `deinitLock`, no free — and LEAVES `p` NON-NIL. That is the channel: after a destroy in the OWNING process `p` is nil, so `p != nil` after the call is exactly "this process was refused". A child may not free even its own COW copy; see the proc's doc comment for why that was decided rather than allowed. |
+##   | `collectFinal` (lease) | closes nothing and returns an EMPTY union with `complete = false`, the result's own "not evidence" channel. The parent's producers keep inserting. |
 ##
-##   All four guards are placed BEFORE the first `withLock`, deliberately. A
+##   All five guards are placed BEFORE the first `withLock`, deliberately. A
 ##   `fork()` from a multi-threaded host — which is the shape this pool is built
 ##   for — can copy the pool's mutex in a LOCKED state if another thread held it
 ##   at the instant of the fork, so a child that reached a `withLock` at all
 ##   would deadlock on a lock nobody will ever release.
 ##
-##   READ THAT PRECISELY, because it is a statement about the four MUTATING
+##   READ THAT PRECISELY, because it is a statement about the five MUTATING
 ##   entry points and not about the module. Three exported procs are unguarded
 ##   and DO take the lock: `stats`, `idleChains` and `leasedChains`. They mutate
 ##   nothing and unlink nothing, so they are outside the ownership rule — but
@@ -104,7 +106,7 @@
 ##   recorded rather than fixed: guarding them would mean inventing a return
 ##   value for "you are not the owner" on three procs whose types have no room
 ##   for one (`0` is a legitimate idle count), and a child inspecting a pool it
-##   is forbidden to use is already a caller error. If a fifth MUTATING entry
+##   is forbidden to use is already a caller error. If a sixth MUTATING entry
 ##   point is ever added it belongs in the table above; if one of these three
 ##   ever grows a write, it stops being an exception and needs a guard.
 ##
@@ -193,11 +195,11 @@
 ## shard files for as long as the pool object lives, and `close` will keep
 ## telling you so.
 
-import std/[locks, os, strutils]
+import std/[locks, os, strutils, times]
 import ../shm_gset
 import ./transport
 
-export transport.SetHost, transport.ResetStatus
+export transport.SetHost, transport.ResetStatus, transport.FinalUnion
 
 type
   PoolRefusal* = enum
@@ -628,7 +630,9 @@ proc release*(l: var SetLease) =
 # Deliberately partial: everything an ACTION needs to read its evidence, and
 # nothing that recycles, ends or tears down the chain. `reset`, `finish` and
 # `markConsumerGone` are the pool's, which is what "the pool owns reset" means
-# in the type system rather than in a comment.
+# in the type system rather than in a comment. `collectFinal` closes admission,
+# because that is how the evidence is taken, and neither recycles nor tears
+# down anything; `release` still ends the action.
 
 proc available*(l: SetLease): bool = l.live
 proc refusal*(l: SetLease): PoolRefusal = l.why
@@ -648,8 +652,28 @@ proc producerAttaches*(l: SetLease): uint64 =
   if l.live: l.host.producerAttaches else: 0'u64
 
 iterator items*(l: var SetLease): seq[byte] =
+  ## Not the action's evidence while a producer may still be attached; that is
+  ## `collectFinal`'s union.
   if l.live:
     for e in l.host.items: yield e
+
+proc collectFinal*(l: var SetLease; bound: Duration): FinalUnion =
+  ## The action's evidence: `transport.collectFinal` on the leased chain. It
+  ## closes admission (a producer of this action that emits afterwards gets
+  ## `emConsumerGone`), drains for up to `bound` (no live producer in the
+  ## registry, no insert in flight) and then walks every shard once;
+  ## `complete` is false when the drain did not finish. Call it before
+  ## `release`, which ends the action.
+  ##
+  ## OWNER-ONLY, the fifth entry point in the header's table. Closing admission
+  ## mutates the chain: from a fork child holding an inherited lease it would
+  ## mark the consumer gone on the chain the PARENT is still serving an action
+  ## with, as a child's `release` would. From a foreign process it closes
+  ## nothing and returns an empty result with `complete = false`; so does a
+  ## spent or refused lease.
+  if not l.live or l.pool == nil or not l.pool.ownsThisProcess():
+    return FinalUnion(complete: false)
+  l.host.collectFinal(bound)
 
 proc snapshot*(l: var SetLease): seq[seq[byte]] =
   if l.live: l.host.snapshot() else: @[]

@@ -115,7 +115,10 @@ test: check-runner-parity
     nim c -r {{nim_flags}} tests/test_nimcache_is_worktree_local.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_platform.nim
     nim c -r {{nim_flags}} tests/test_shm_gset.nim
-    nim c -r {{nim_flags}} tests/test_shm_gset_transport.nim
+    # -d:shmGSetScheduleHooks is REQUIRED: the final-union (LF-1) cases pause an
+    # admitted emit through the schedule hooks, and the file refuses to compile
+    # without the flag rather than run weaker. Must stay in step with the nimble task.
+    nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_shm_gset_transport.nim
     nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_generation_publisher.nim
     nim c -r {{nim_flags}} tests/test_producer_policy_word.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_lf5.nim

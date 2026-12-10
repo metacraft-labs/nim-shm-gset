@@ -69,6 +69,13 @@ type
     # Appended so every earlier point keeps its ordinal.
     spChainLockOpened         ## chain-lock descriptor open; about to wait for
                               ## the lock
+    # --- final-union drain seam ---
+    # Fires in `collectFinal`'s drain, each time it finds a live producer or
+    # an insert in flight and is about to wait. It is how a test releases a
+    # paused insert exactly while the consumer is waiting for it. Appended so
+    # every earlier point keeps its ordinal.
+    spFinalDrainPoll      ## admission is closed and the chain is not yet
+                          ## quiescent; about to wait and look again
 
   ScheduleHook* = proc (point: SchedulePoint) {.gcsafe, raises: [].}
 
