@@ -1300,7 +1300,14 @@ when shmGSetSupported:
     # whose owner is alive). Under the lock, either retirement's unlink runs
     # after this link and removes the new shard with the rest, or this
     # producer sees the mark (or the anchor already gone) and links nothing.
-    let lk = lockChain(s.path0)
+    # `lockChain`, with the seam between its open and its lock: a grower that
+    # opened the anchor before a retirement unlinked it still locks that
+    # inode, and only the mark tells it the chain is retired.
+    var lk = openReadOnly(s.path0)
+    scheduleHook(spChainLockOpened)
+    if lk.isValid and not lockChainExclusive(lk):
+      closeFile(lk)
+      lk = InvalidShmFile
     if not lk.isValid or s.chainRetired:
       unlockChain(lk)
       unlinkPath(tmp)

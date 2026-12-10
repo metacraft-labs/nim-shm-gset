@@ -1234,6 +1234,39 @@ suite "retirement against a producer that is growing the chain":
                                                 # landed before the unlink walk
     check p.close() == 0
 
+  test "a producer that opened the chain lock before the retirement finds the mark":
+    # The order in which only the RETIRED MARK can stop the link: the producer
+    # opened its chain-lock descriptor on shard0 before the retirement, so the
+    # anchor's unlink does not turn it away; it takes the lock on the unlinked
+    # inode once the retirement releases it, and must read the mark there.
+    let dir = freshDir("retire-after-lock-open")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    resetGrowth(spChainLockOpened)
+    var th: Thread[string]
+    createThread(th, growingProducer, anchor)
+    while gGrowPaused.load(moAcquire) == 0: yieldThread()
+    # Fixture: the producer attached and holds an open descriptor of the
+    # anchor, not yet the lock, with the chain still one shard long.
+    check gGrowAttachFailed.load(moAcquire) == 0
+    check l.shardCount == 1
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    l.release()                                 # maxIdle = 0: this retires
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    check chainShardsLeft(dir, anchor).len == 0
+    gGrowGo.store(1, moRelease)                 # the producer locks now
+    joinThread(th)
+    check gGrowStatus.load(moAcquire) != 0
+    let left = chainFilesLeft(dir, anchor)
+    if left.len > 0: echo "    [left on disk] ", left
+    check left.len == 0                         # PRIMARY ASSERTION: the mark
+                                                # refused the link
+    check p.close() == 0
+
   test "retirement waits for a producer that is linking a shard, then removes it":
     # The other order: the producer already holds the chain lock, has re-read
     # the chain as not retired, and is about to link. Retirement must wait for

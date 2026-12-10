@@ -61,6 +61,14 @@ type
     # Appended so every earlier point keeps its ordinal.
     spChainLockedBeforeLink   ## chain lock held, chain not retired; about to
                               ## link the new shard
+    # Fires in growth after the grower OPENED its chain-lock descriptor on
+    # shard0 and before it waits for the lock. A grower parked here across a
+    # retirement holds a descriptor of the anchor the retirement unlinks, so
+    # it takes the lock on that inode afterwards and must find the retired
+    # mark there, since the anchor's absence no longer tells it anything.
+    # Appended so every earlier point keeps its ordinal.
+    spChainLockOpened         ## chain-lock descriptor open; about to wait for
+                              ## the lock
 
   ScheduleHook* = proc (point: SchedulePoint) {.gcsafe, raises: [].}
 
