@@ -186,6 +186,15 @@ when shmGSetSupported and defined(shmGSetScheduleHooks):
     ## 4.29e9 real recycles. Compile-time gated, so it cannot ship.
     h.s.forceGenerationForTest(g)
 
+proc markRetired*[K](h: var SetHostT[K]) =
+  ## Mark the chain RETIRED in shard0's header, so no producer links a new
+  ## shard into it. Retirement is final: `reset` does not clear the mark. The
+  ## caller holds the chain lock (`lockChain(h.path0)`) and unlinks the chain's
+  ## files before it releases the lock; that is what `SetPool` does when it
+  ## retires a chain. Must be called while the handle is still mapped, i.e.
+  ## before `finish`.
+  h.s.markChainRetired()
+
 proc finish*[K](h: var SetHostT[K]) =
   ## End the host lifecycle: announce the consumer is gone (so any late producer
   ## `emit` fast-fails with `emConsumerGone`), then unmap. Terminal for THIS

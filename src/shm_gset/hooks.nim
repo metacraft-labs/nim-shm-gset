@@ -54,6 +54,13 @@ type
     # ordinal.
     spBeforeDeadProducerClear ## a registry entry's pid was judged dead; about
                               ## to CAS the entry to 0
+    # --- chain-lock seam ---
+    # Fires in growth while the grower HOLDS the chain lock and has re-read the
+    # chain as not retired, just before the link. It is how a test holds a
+    # grower inside the lock while the owner tries to retire the chain.
+    # Appended so every earlier point keeps its ordinal.
+    spChainLockedBeforeLink   ## chain lock held, chain not retired; about to
+                              ## link the new shard
 
   ScheduleHook* = proc (point: SchedulePoint) {.gcsafe, raises: [].}
 

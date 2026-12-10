@@ -64,6 +64,7 @@
 ## `link(tmp, final)` (exclusive publish)      `CreateHardLinkW`, else `MoveFileExW`
 ## `unlink(p)`                                 `DeleteFileW(p)`
 ## `flock(fd, LOCK_EX|LOCK_NB)`                `LockFileEx(EXCLUSIVE|FAIL_IMMEDIATELY)`
+## `flock(fd, LOCK_EX)` (chain lock)           `LockFileEx(EXCLUSIVE)`, a byte past EOF
 ## `kill(pid, 0)` / `ESRCH`                    `OpenProcess` + `WaitForSingleObject(h, 0)`
 ## `sched_yield()`                             `SwitchToThread()`
 ## `/proc/sys/kernel/random/boot_id`           `NtQuerySystemInformation` `BootTime`
@@ -263,6 +264,25 @@ when defined(windows):
     var ov: array[4, uint64]
     unlockFileEx(Handle(f), 0, -1, -1, addr ov) != 0
 
+  const ChainLockOffset = 0x7FFF_FFFF_0000_0000'u64
+    ## The byte `lockChainExclusive` locks: far past the end of any shard, so
+    ## the MANDATORY Win32 lock never refuses a read of the header or the data.
+    ## It lies inside the reaper's whole-file range, so the two still exclude
+    ## each other, as the two `flock`s do on POSIX.
+
+  proc lockChainExclusive*(f: ShmFile): bool =
+    ## Blocking `flock(fd, LOCK_EX)`, held for a few syscalls only: around
+    ## linking a new shard, and around retiring the chain. Released when the
+    ## handle closes, so also when its holder dies.
+    var ov: array[4, uint64]     # OVERLAPPED; [2] is Offset | OffsetHigh << 32
+    ov[2] = ChainLockOffset
+    lockFileEx(Handle(f), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, addr ov) != 0
+
+  proc unlockChainExclusive*(f: ShmFile) =
+    var ov: array[4, uint64]
+    ov[2] = ChainLockOffset
+    discard unlockFileEx(Handle(f), 0, 1, 0, addr ov)
+
   # --- processes ------------------------------------------------------------
 
   proc processAlive*(pid: uint64): bool =
@@ -430,6 +450,19 @@ elif shmGSetPlatformSupported:
 
   proc unlockExclusive*(f: ShmFile): bool {.discardable.} =
     flockRaw(cint(f), LOCK_UN) == 0
+
+  proc lockChainExclusive*(f: ShmFile): bool =
+    ## Blocking `flock(fd, LOCK_EX)`, held for a few syscalls only: around
+    ## linking a new shard, and around retiring the chain. `flock` belongs to
+    ## the open file description, so two descriptors opened separately exclude
+    ## each other even inside one process, and the kernel drops the lock when
+    ## the descriptor closes, so also when its holder dies.
+    while true:
+      if flockRaw(cint(f), LOCK_EX) == 0: return true
+      if errno != EINTR: return false
+
+  proc unlockChainExclusive*(f: ShmFile) =
+    discard flockRaw(cint(f), LOCK_UN)
 
   proc processAlive*(pid: uint64): bool =
     if pid == 0: return false

@@ -354,6 +354,14 @@ const ShFlagDrained* = 1'u32
   ## newer shard, so readers may skip it (§ flattening/retirement). Set by a
   ## flattener with a release CAS AFTER all copies succeed; never cleared.
 
+const ShFlagChainRetired* = 2'u32
+  ## Header flag, on SHARD0 only: the chain's owner has retired it and is
+  ## unlinking (or has unlinked) its files, so no process may link a new shard
+  ## into it. Set by `markChainRetired` while its caller holds the chain lock
+  ## (`lockChain`), and read by growth under the same lock just before its
+  ## link; never cleared, since retirement is final. A build that predates the
+  ## flag ignores the bit, and grows the chain as before.
+
 # One slot is a single u64 "entry": `(generation shl 32) or offset`, where
 # `offset` is the absolute byte offset (within THIS shard's mapping) of the
 # element's arena record. 0 == never written; an entry whose generation is not
@@ -1182,6 +1190,42 @@ when shmGSetSupported:
     let occ = genStampedValue(loadU64Relaxed(sm.base, ShOffOccupied), gen)
     occ * uint64(LoadDen) >= uint64(sm.cap * LoadNum)
 
+  proc lockChain*(path0: string): ShmFile =
+    ## Take the CHAIN LOCK of the chain anchored at `path0`, blocking: an
+    ## exclusive advisory lock (`flock`; `LockFileEx` on Win32) on a descriptor
+    ## of shard0 opened for the purpose. Linking a shard and retiring the chain
+    ## each hold it, so the two are serialized; both hold it for a few syscalls
+    ## only. The lock dies with the descriptor, so a holder that is killed
+    ## releases it. Returns `InvalidShmFile` when the anchor cannot be opened
+    ## (it is gone: the chain was retired or reaped) or the lock fails; release
+    ## with `unlockChain`, which accepts that value.
+    result = openReadOnly(path0)
+    if result.isValid and not lockChainExclusive(result):
+      closeFile(result)
+      result = InvalidShmFile
+
+  proc unlockChain*(f: ShmFile) =
+    ## Release and close what `lockChain` returned.
+    if f.isValid:
+      unlockChainExclusive(f)
+      closeFile(f)
+
+  proc chainRetired*[K](s: ShmGSetT[K]): bool =
+    ## Whether shard0 carries `ShFlagChainRetired`. False when not mapped.
+    if not s.available or s.shards.len == 0 or s.shards[0].base.isNil:
+      return false
+    (loadU32Acquire(s.shards[0].base, ShOffFlags) and ShFlagChainRetired) !=
+      0'u32
+
+  proc markChainRetired*[K](s: var ShmGSetT[K]) =
+    ## Set `ShFlagChainRetired` on shard0. The caller holds the chain lock and
+    ## unlinks the chain's files before releasing it.
+    if not s.available or s.shards.len == 0 or s.shards[0].base.isNil: return
+    let b = s.shards[0].base
+    var cur = loadU32Acquire(b, ShOffFlags)
+    while (cur and ShFlagChainRetired) == 0'u32:
+      if casU32(b, ShOffFlags, cur, cur or ShFlagChainRetired): return
+
   # Process-global tmp uniquifier. A per-`ShmGSet` counter is NOT enough: two
   # producer THREADS in the same process share `currentPid()` and both start their
   # own `tmpCtr` at 1, so they would forge the SAME `.shardtmp.<pid>.1` name and
@@ -1248,7 +1292,22 @@ when shmGSetSupported:
     unmapShared(cast[pointer](base), size)
     closeFile(tfd)
     scheduleHook(spBeforeShardLink)
+    # The link is serialized with retirement under the chain lock, and the
+    # chain is re-read as not retired INSIDE it. A check before the lock is not
+    # enough: this producer can be descheduled between the check and the link
+    # while the owner retires the chain and unlinks its files, and a shard
+    # linked after that walk is a file no one removes (the reaper skips a chain
+    # whose owner is alive). Under the lock, either retirement's unlink runs
+    # after this link and removes the new shard with the rest, or this
+    # producer sees the mark (or the anchor already gone) and links nothing.
+    let lk = lockChain(s.path0)
+    if not lk.isValid or s.chainRetired:
+      unlockChain(lk)
+      unlinkPath(tmp)
+      return false
+    scheduleHook(spChainLockedBeforeLink)
     let linked = linkExclusive(tmp, finalPath)
+    unlockChain(lk)
     scheduleHook(spAfterShardLink)
     unlinkPath(tmp)       # drop the temp name either way
     if linked: return true
@@ -2440,6 +2499,10 @@ else:
   proc growthFailures*[K](s: var ShmGSetT[K]): uint64 = 0
   proc chainBudgetBytes*[K](s: var ShmGSetT[K]): uint64 = 0
   proc markConsumerGone*[K](s: var ShmGSetT[K]) = discard
+  proc markChainRetired*[K](s: var ShmGSetT[K]) = discard
+  proc chainRetired*[K](s: ShmGSetT[K]): bool = false
+  proc lockChain*(path0: string): int = -1
+  proc unlockChain*(f: int) = discard
   proc runId*[K](s: ShmGSetT[K]): string = ""
   proc consumerAlive*[K](s: ShmGSetT[K]): bool = false
   proc generation*[K](s: ShmGSetT[K]): uint64 = GenerationNone
