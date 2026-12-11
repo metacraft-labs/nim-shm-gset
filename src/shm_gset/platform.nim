@@ -377,11 +377,40 @@ elif shmGSetPlatformSupported:
   proc openNewExclusive*(path: string): ShmFile =
     ShmFile(open(path.cstring, O_RDWR or O_CREAT or O_EXCL, 0o600))
 
+  var O_NOFOLLOW_P {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+    ## Not in `std/posix` on every platform.
+
+  proc openRegular(path: string; access: cint): ShmFile =
+    ## Open an EXISTING file by name only if it is a regular file.
+    ##
+    ## The files this library opens by name sit in a directory the processes
+    ## it serves can write to (io-mon keeps the set's shards in a monitored
+    ## command's capture directory), so the name may hold anything they put
+    ## there. A read-only open of a FIFO with no writer does not return
+    ## (POSIX `open(2)`, `O_NONBLOCK`:
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html),
+    ## which left a grower blocked for ever in `lockChain`. So the open is
+    ## non-blocking and does not follow a link, and anything `fstat` does not
+    ## call a regular file is closed and refused (`InvalidShmFile`), which
+    ## every caller already handles as "the file is not there". `O_NONBLOCK`
+    ## changes nothing for a regular file: reads, `mmap` and `flock` behave
+    ## as before (`flock` waits only without `LOCK_NB`, whatever the
+    ## descriptor's flags).
+    let fd = open(path.cstring, access or O_NONBLOCK or O_NOFOLLOW_P)
+    if fd < 0:
+      return InvalidShmFile
+    var st: Stat
+    if fstat(fd, st) != 0 or not S_ISREG(st.st_mode):
+      discard close(fd)
+      errno = ENOENT
+      return InvalidShmFile
+    ShmFile(fd)
+
   proc openReadWrite*(path: string): ShmFile =
-    ShmFile(open(path.cstring, O_RDWR))
+    openRegular(path, O_RDWR)
 
   proc openReadOnly*(path: string): ShmFile =
-    ShmFile(open(path.cstring, O_RDONLY))
+    openRegular(path, O_RDONLY)
 
   proc closeFile*(f: ShmFile) =
     if f.isValid: discard close(cint(f))

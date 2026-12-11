@@ -412,3 +412,69 @@ suite "the chosen-base contract":
     check peek(v, 0) == 0xCAFE_BABE_DEAD_F00D'u64
     unmapShared(v, Sz)
     closeFile(f)
+
+when not defined(windows):
+  # THE REGULAR-FILE CONTRACT. Every file this library opens by name lives in
+  # a directory the processes it serves can write to: io-mon puts the set's
+  # shard files in a monitored command's capture directory, and the command
+  # can replace any of them. POSIX `open(2)` does not return from a read-only
+  # open of a FIFO that has no writer
+  # (https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html,
+  # `O_NONBLOCK`), so a FIFO swapped in for shard0 left a producer that grew
+  # the set blocked for ever in `lockChain`. Measured through io-mon's
+  # `io-mon run` at nim-shm-gset `b95bb35`: the monitored shell sat in
+  # `wait_for_partner` until killed. So `openReadOnly` / `openReadWrite`
+  # open without blocking and without following a link, and refuse
+  # (`InvalidShmFile`) anything `fstat` does not call a regular file; a
+  # grower then finds the chain gone and counts a growth failure. A watchdog
+  # alarm turns a regression (an open that never returns) into a failure.
+  proc onOpenWatchdog(sig: cint) {.noconv.} =
+    const msg = "\nWATCHDOG: an open by name blocked on a non-regular file\n"
+    discard posix.write(2, msg.cstring, msg.len)
+    exitnow(3)
+
+  suite "the regular-file contract":
+
+    setup:
+      signal(SIGALRM, onOpenWatchdog)
+      discard alarm(60)
+
+    teardown:
+      discard alarm(0)
+
+    test "openReadOnly and openReadWrite refuse a FIFO without blocking":
+      let dir = freshDir("fifo")
+      defer: removeDir(dir)
+      let path = dir / "shard0"
+      require mkfifo(path.cstring, 0o600.Mode) == 0
+      let ro = openReadOnly(path)
+      check (not ro.isValid)                  # PRIMARY ASSERTION
+      if ro.isValid: closeFile(ro)
+      let rw = openReadWrite(path)
+      check (not rw.isValid)                  # PRIMARY ASSERTION
+      if rw.isValid: closeFile(rw)
+
+    test "openReadOnly and openReadWrite do not follow a symlink":
+      let dir = freshDir("link")
+      defer: removeDir(dir)
+      let target = dir / "real.bin"
+      closeFile(makeSized(target, Sz))
+      createSymlink(target, dir / "shard0")
+      check (not openReadOnly(dir / "shard0").isValid)   # PRIMARY ASSERTION
+      check (not openReadWrite(dir / "shard0").isValid)  # PRIMARY ASSERTION
+      # Control: the regular file itself still opens both ways.
+      let ro = openReadOnly(target)
+      check ro.isValid
+      closeFile(ro)
+      let rw = openReadWrite(target)
+      check rw.isValid
+      closeFile(rw)
+
+    test "lockChain on a FIFO in shard0's place returns no lock, without blocking":
+      let dir = freshDir("lockfifo")
+      defer: removeDir(dir)
+      let path0 = dir / "shard0"
+      require mkfifo(path0.cstring, 0o600.Mode) == 0
+      let lk = lockChain(path0)
+      check (not lk.isValid)                  # PRIMARY ASSERTION
+      unlockChain(lk)
