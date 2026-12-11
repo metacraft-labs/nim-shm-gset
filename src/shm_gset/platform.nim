@@ -377,9 +377,6 @@ elif shmGSetPlatformSupported:
   proc openNewExclusive*(path: string): ShmFile =
     ShmFile(open(path.cstring, O_RDWR or O_CREAT or O_EXCL, 0o600))
 
-  var O_NOFOLLOW_P {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
-    ## Not in `std/posix` on every platform.
-
   proc openRegular(path: string; access: cint): ShmFile =
     ## Open an EXISTING file by name only if it is a regular file.
     ##
@@ -390,13 +387,19 @@ elif shmGSetPlatformSupported:
     ## (POSIX `open(2)`, `O_NONBLOCK`:
     ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html),
     ## which left a grower blocked for ever in `lockChain`. So the open is
-    ## non-blocking and does not follow a link, and anything `fstat` does not
-    ## call a regular file is closed and refused (`InvalidShmFile`), which
-    ## every caller already handles as "the file is not there". `O_NONBLOCK`
-    ## changes nothing for a regular file: reads, `mmap` and `flock` behave
-    ## as before (`flock` waits only without `LOCK_NB`, whatever the
-    ## descriptor's flags).
-    let fd = open(path.cstring, access or O_NONBLOCK or O_NOFOLLOW_P)
+    ## non-blocking, and anything `fstat` on the open descriptor does not call
+    ## a regular file is closed and refused (`InvalidShmFile`); callers
+    ## already handle a failed open (the chain is gone, the shard missing or
+    ## unusable). `O_NONBLOCK` changes nothing for a regular file: reads,
+    ## `mmap` and `flock` behave as before (`flock` waits only without
+    ## `LOCK_NB`, whatever the descriptor's flags).
+    ##
+    ## A symbolic link is still followed. The check is on what the open
+    ## reached, so a link to a FIFO is refused like the FIFO itself, while a
+    ## link to a real shard still attaches: io-mon names a chain through such
+    ## a link in a test of its forged-pin defence, where the producer must
+    ## reach the host's set so that its records are graded there.
+    let fd = open(path.cstring, access or O_NONBLOCK)
     if fd < 0:
       return InvalidShmFile
     var st: Stat

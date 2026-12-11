@@ -424,8 +424,8 @@ when not defined(windows):
   # the set blocked for ever in `lockChain`. Measured through io-mon's
   # `io-mon run` at nim-shm-gset `b95bb35`: the monitored shell sat in
   # `wait_for_partner` until killed. So `openReadOnly` / `openReadWrite`
-  # open without blocking and without following a link, and refuse
-  # (`InvalidShmFile`) anything `fstat` does not call a regular file; a
+  # open without blocking, and refuse (`InvalidShmFile`) anything `fstat`
+  # on the open descriptor does not call a regular file; a
   # grower then finds the chain gone and counts a growth failure. A watchdog
   # alarm turns a regression (an open that never returns) into a failure.
   proc onOpenWatchdog(sig: cint) {.noconv.} =
@@ -454,21 +454,30 @@ when not defined(windows):
       check (not rw.isValid)                  # PRIMARY ASSERTION
       if rw.isValid: closeFile(rw)
 
-    test "openReadOnly and openReadWrite do not follow a symlink":
+    test "a symlink to a FIFO is refused without blocking":
+      let dir = freshDir("linkfifo")
+      defer: removeDir(dir)
+      let fifo = dir / "elsewhere"
+      require mkfifo(fifo.cstring, 0o600.Mode) == 0
+      createSymlink(fifo, dir / "shard0")
+      check (not openReadOnly(dir / "shard0").isValid)   # PRIMARY ASSERTION
+      check (not openReadWrite(dir / "shard0").isValid)  # PRIMARY ASSERTION
+
+    test "a symlink to a regular file still opens both ways":
+      # Links are followed: what is checked is the file the open reached.
+      # io-mon names a chain through a link to its shard in a test of its
+      # forged-pin defence, and the producer must still attach there.
       let dir = freshDir("link")
       defer: removeDir(dir)
       let target = dir / "real.bin"
       closeFile(makeSized(target, Sz))
       createSymlink(target, dir / "shard0")
-      check (not openReadOnly(dir / "shard0").isValid)   # PRIMARY ASSERTION
-      check (not openReadWrite(dir / "shard0").isValid)  # PRIMARY ASSERTION
-      # Control: the regular file itself still opens both ways.
-      let ro = openReadOnly(target)
-      check ro.isValid
-      closeFile(ro)
-      let rw = openReadWrite(target)
-      check rw.isValid
-      closeFile(rw)
+      let ro = openReadOnly(dir / "shard0")
+      check ro.isValid                                    # PRIMARY ASSERTION
+      if ro.isValid: closeFile(ro)
+      let rw = openReadWrite(dir / "shard0")
+      check rw.isValid                                    # PRIMARY ASSERTION
+      if rw.isValid: closeFile(rw)
 
     test "lockChain on a FIFO in shard0's place returns no lock, without blocking":
       let dir = freshDir("lockfifo")
