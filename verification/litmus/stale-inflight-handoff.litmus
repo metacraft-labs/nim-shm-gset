@@ -1,0 +1,51 @@
+C stale-inflight-handoff
+(*
+ * nim-shm-gset RESET: the handoff of an older generation's in-flight count
+ * (src/shm_gset.nim `raiseInFlight` vs `staleWritersPossible`).
+ *
+ * `reset` does not wait for inserts in flight. An insert that read generation
+ * G before the recycle is still counted in the in-flight word, stamped G. The
+ * first raise under G+1 moves that count out of the way:
+ *
+ *   raiseInFlight (G+1):  add the older count to the stale word, THEN CAS the
+ *                         in-flight word from (G, n) to (G+1, 1).
+ *   staleWritersPossible: (a reserve under G+1 deciding whether it may rebase
+ *                         the arena) read the in-flight word, THEN the stale
+ *                         word.
+ *
+ * The count must be in one of the two words whenever the reserve looks. The
+ * dangerous outcome is the reserve reading the MOVED in-flight word and a
+ * stale count of zero: it then rebases the arena to its start under an older
+ * insert that has reserved space and not yet written it, and that insert's
+ * record overwrites one of generation G+1's.
+ *
+ * This is MESSAGE PASSING: the stale word is the payload and the in-flight
+ * word the flag. The code makes all four accesses seq_cst (the in-flight word
+ * is also one side of the final-union-admission handshake); the RELAXED
+ * control shows that the ordering is load-bearing.
+ *
+ * Encoding: in-flight 1 = (G, 1), one insert of generation G in flight;
+ * in-flight 2 = (G+1, 1), the count moved. The fetch-add on the stale word is
+ * modelled as a successful CAS from 0 to 1: with the stale word initially 0
+ * and no other writer here, that is the same seq_cst read-modify-write.
+ *
+ * EXPECTED (C11 models): "Never" -> Forbidden.
+ *)
+{
+  inflight = 1;
+  stale = 0;
+  expected_stale = 0;
+  expected_inflight = 1;
+}
+
+P0 (atomic_int *inflight, atomic_int *stale, int *expected_stale, int *expected_inflight) {   /* raiseInFlight under G+1 */
+  atomic_compare_exchange_strong_explicit(stale, expected_stale, 1, memory_order_seq_cst, memory_order_seq_cst);
+  atomic_compare_exchange_strong_explicit(inflight, expected_inflight, 2, memory_order_seq_cst, memory_order_seq_cst);
+}
+
+P1 (atomic_int *inflight, atomic_int *stale) {     /* staleWritersPossible */
+  int r0 = atomic_load_explicit(inflight, memory_order_seq_cst);
+  int r1 = atomic_load_explicit(stale, memory_order_seq_cst);
+}
+
+exists (1:r0=2 /\ 1:r1=0)

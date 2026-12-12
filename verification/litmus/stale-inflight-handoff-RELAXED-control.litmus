@@ -1,0 +1,32 @@
+C stale-inflight-handoff-RELAXED-control
+(*
+ * CONTROL for stale-inflight-handoff. The same message-passing shape with all
+ * four accesses relaxed: the stale-word read-modify-write, the CAS that moves
+ * the in-flight word, and both reads.
+ *
+ * This must be ALLOWED ("Sometimes") on every C11 model: with these orders the
+ * reserve can read the moved in-flight word and a stale count of zero in the
+ * same execution, and would then rebase the arena under an older insert that
+ * is still in flight. That is what makes the ordering in the shipped handoff
+ * load-bearing.
+ *
+ * EXPECTED: Allowed ("Sometimes").
+ *)
+{
+  inflight = 1;
+  stale = 0;
+  expected_stale = 0;
+  expected_inflight = 1;
+}
+
+P0 (atomic_int *inflight, atomic_int *stale, int *expected_stale, int *expected_inflight) {   /* raiseInFlight under G+1 */
+  atomic_compare_exchange_strong_explicit(stale, expected_stale, 1, memory_order_relaxed, memory_order_relaxed);
+  atomic_compare_exchange_strong_explicit(inflight, expected_inflight, 2, memory_order_relaxed, memory_order_relaxed);
+}
+
+P1 (atomic_int *inflight, atomic_int *stale) {     /* staleWritersPossible */
+  int r0 = atomic_load_explicit(inflight, memory_order_relaxed);
+  int r1 = atomic_load_explicit(stale, memory_order_relaxed);
+}
+
+exists (1:r0=2 /\ 1:r1=0)

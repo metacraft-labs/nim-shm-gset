@@ -579,6 +579,8 @@ The reset/recycling litmus additions, and what each pins:
 | `reset-seal-vs-register-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86** — which is why this pair is `seq_cst`. |
 | `final-union-admission.litmus` | **SB (Dekker), seq_cst** | `collectFinal` (close admission, then read the in-flight count) and an admitted insert (raise the count, then read the liveness token) cannot both miss each other. Forbidden. |
 | `final-union-admission-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86**: the second `seq_cst` pair, for the same reason as the first. |
+| `stale-inflight-handoff.litmus` | MP, seq_cst read-modify-writes, then two reads | a reserve that sees the in-flight word moved on to a newer generation also sees the older generation's count in the stale word (`raiseInFlight` vs `staleWritersPossible`), so it does not rebase the arena under an insert that read the previous generation. Forbidden. **NOT RUN yet**: added without herd7; the lander runs `just verify-litmus`. |
+| `stale-inflight-handoff-RELAXED-control.litmus` | MP, relaxed | Allowed: the ordering is load-bearing. **NOT RUN yet**, as above. |
 
 The `C` litmus tests encode the exact release→acquire message-passing shape of
 every publish pair: slot publish, arena-offset follow, header-magic attach,
