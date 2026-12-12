@@ -570,10 +570,14 @@ type
                                ## shard taken AFTER admission closed
     complete*: bool            ## true only when the drain finished: no live
                                ## producer in the registry and no insert in
-                               ## flight. False when the bound ran out first, or
-                               ## when the call was refused (not a consumer,
-                               ## not attached); the caller then reports the
-                               ## evidence as incomplete, never as final
+                               ## flight. False when the bound ran out first,
+                               ## when an admission-checked insert was refused
+                               ## (a refused duplicate too: this can only
+                               ## under-claim), when the chain was recycled or
+                               ## retired during the call, or when the call was
+                               ## refused (not a consumer, not attached); the
+                               ## caller then reports the evidence as
+                               ## incomplete, never as final
 
   ReapedSegment* = object
     ## One chain the reaper collected, with the identity it was ATTRIBUTED to.
@@ -1310,7 +1314,7 @@ when shmGSetSupported:
     ##   closed admission, a newer generation once the chain was recycled. The
     ##   refusal is counted under `gen` before the count is lowered, so a drain
     ##   that saw the raise sees the refusal too, and `collectFinal` reports the
-    ##   union incomplete: the refused element is missing from it.
+    ##   union incomplete: the refused element may be missing from it.
     ##
     ## On true the caller writes and then lowers.
     scheduleHook(spBeforeInFlightRaise)
@@ -2542,8 +2546,8 @@ when shmGSetSupported:
     ##    insert was refused under this generation. It is `false` when the
     ##    bound ran out first (a producer that is still alive, one the registry
     ##    does not track, or an insert whose process died before it lowered the
-    ##    count), when an insert was refused (its element is missing from the
-    ##    union), and when the chain was recycled or retired while the call
+    ##    count), when an insert was refused (its element may be missing from
+    ##    the union), and when the chain was recycled or retired while the call
     ##    ran. The union is returned either way, and an incomplete one must be
     ##    reported as incomplete, never as final.
     ##
@@ -2553,9 +2557,11 @@ when shmGSetSupported:
     ## inside the insert's in-flight window, so one that a running drain saw
     ## is counted before the drain ends. A refusal that happens after this
     ## call has returned cannot change the union it returned; its producer
-    ## still gets `emConsumerGone`. Refusals are counted before the probe, so a
-    ## refused duplicate (an element already in the union) also makes the
-    ## result incomplete. `complete` says nothing about saturation:
+    ## still gets `emConsumerGone`. A call refused before its probe is counted
+    ## too, so a refused duplicate (an element already in the union) also makes
+    ## the result incomplete. That is deliberate: the rule can only under-claim
+    ## (report a whole union as incomplete), never over-claim. `complete` says
+    ## nothing about saturation:
     ## read `growthFailures` after the call as well, as for any union. A loss
     ## marker is counted in flight like a slot claim, so one that a drained
     ## insert set is already visible there.

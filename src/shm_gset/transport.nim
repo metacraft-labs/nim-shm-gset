@@ -96,7 +96,9 @@ proc emit*[K](p: var SetProducerT[K]; blob: openArray[byte]): EmitStatus =
   ## `release`) it returns `emConsumerGone` and publishes nothing, a duplicate
   ## included, and an emit admitted before the close is one `collectFinal`
   ## waits for. A refusal is counted, so a final union taken after it reports
-  ## itself incomplete: the refused element is not in it. The same holds for
+  ## itself incomplete: the refused element may not be in it. A refused
+  ## duplicate counts too, so the rule can only under-claim, never
+  ## over-claim. The same holds for
   ## an emit whose generation the host has recycled (`reset`) under it.
   if not p.s.available: return emUnavailable
   if p.maxElementBytes > 0 and blob.len > p.maxElementBytes:

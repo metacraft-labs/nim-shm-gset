@@ -294,29 +294,38 @@ for v in s.withPrimaryKey(keyBytes):          # the probe run IS the enumeration
 ## API sketch
 
 ```nim
-import shm_gset
+import shm_gset/transport
 
-# CONSUMER (owner): create shard0, register liveness, get the well-known path.
-var s = createSet(dir, runId)          # shard0Cap / shard0ArenaCap optional
-setEnv("REPRO_MONITOR_DEP_SHM", s.path0)
+# CONSUMER (host): create shard0, register liveness, get the well-known path.
+var h = startHost(dir, runId)          # shard0Cap / shard0ArenaCap optional
+setEnv("REPRO_MONITOR_DEP_SHM", h.path0)
 
-# PRODUCER: attach by shard0 path; insert is idempotent + lossless.
-var p = attachSet(path0)
-discard p.insert(elementBytes)         # isInserted | isExists | isSaturated | isUnavailable
+# PRODUCER: attach by shard0 path; emit is idempotent + lossless, and refused
+# (emConsumerGone, counted) once the host has closed admission.
+var p = attachProducer(path0)
+# emInserted | emExists | emSaturated | emConsumerGone | emOversize | emUnavailable
+discard p.emit(elementBytes)
 # From a signal handler, or with no file descriptor left: shard0 only, never
-# grows. A full shard0 bumps the growth-failure counter instead (isSaturated),
+# grows. A full shard0 bumps the growth-failure counter instead (emSaturated),
 # so the element's absence is still signalled.
-discard p.insertNoGrow(lossElementBytes)
+discard p.emitNoGrow(lossElementBytes)
 
 # CONSUMER: the final union (source of truth for the depfile), taken after
 # admission is closed and inserts in flight have drained ("The final union").
-let final = s.collectFinal(drainBound)
+let final = h.collectFinal(drainBound)
 for element in final.elements: ...
-if not final.complete: ...              # a producer may still insert ⇒ mcIncomplete
-echo s.shardCount(), s.growthFailures()  # metrics; growthFailures>0 ⇒ mcIncomplete
-# shardCount is the directory view. Inserts go to insertShardIndex(), which
-# can be one lower; a flattener bounds its range by that, not by shardCount.
+if not final.complete: ...              # still draining, or an emit refused ⇒ mcIncomplete
+echo h.shardCount(), h.growthFailures()  # metrics; growthFailures>0 ⇒ mcIncomplete
+h.finish()                              # mark the consumer gone, then unmap
+# shardCount is the directory view. Inserts go to the core set's
+# insertShardIndex(), which can be one lower; a flattener bounds its range by
+# that, not by shardCount.
 ```
+
+The core set (`import shm_gset`: `createSet`, `attachSet`, `insert`,
+`insertNoGrow`) is the same chain without that refusal: its inserts are not
+refused after the close (see "The final union"), so producers use `emit` and
+`emitNoGrow`.
 
 ### The final union
 
@@ -340,9 +349,15 @@ If the drain does not finish within `bound` (a producer that is still alive,
 or one the registry does not track), step 3 still runs and returns
 `complete = false`: the caller reports the evidence as incomplete
 (`mcIncomplete`), never as final. An `emit` refused with `emConsumerGone`
-before the union is taken does the same, because its element is missing from
-the union. An `emit` that returned `emInserted` is therefore in a complete
+before the union is taken does the same, because its element may be missing
+from the union. An `emit` that returned `emInserted` is therefore in a complete
 result, and an incomplete result says so.
+
+The refusal rule is conservative. An `emit` refused before it looks for its
+element is counted too, so a refused duplicate, an element the union already
+holds, also makes the union incomplete. The rule can only under-claim
+(report a whole union as incomplete), never over-claim (report a union as
+complete when an element is missing).
 
 **Only `emit` and `emitNoGrow` are refused.** The core `insert` and
 `insertNoGrow` are counted in flight, so the drain waits for one that is
