@@ -13,14 +13,22 @@ A **state-based (convergent) CRDT**: a bounded join-semilattice whose merge is
 order-independent — which is exactly why the shard-and-merge model is correct
 regardless of write order, writer, or duplication.
 
-- **Pure membership.** The only shared-memory mutation is an idempotent
-  *slot-claim* (CAS an empty slot to an element-record offset). There is **no
-  per-element mutable value and no atomic value read-modify-write**, so the
-  lost-update race class does not exist.
-- **Dedup at the source.** Re-observing an element is one CAS that finds it
-  present and returns; the table is bounded by *distinct* elements, not
-  *events*. A probe storm (the same path stat'd thousands of times) collapses,
-  so backpressure never arises — no producer ever blocks, no consumer drains.
+- **Pure membership.** The only shared-memory mutation of the set itself is
+  an idempotent *slot-claim* (CAS an empty slot to an element-record offset).
+  There is **no per-element mutable value**, so the lost-update race class does
+  not exist. The bookkeeping around a claim is counters in shard0's header (the
+  arena bump pointer, the occupancy and loss counters, and the count of inserts
+  in flight that the final union drains), each changed by an atomic
+  read-modify-write.
+- **Dedup at the source.** Re-observing an element is a probe that finds it
+  present and returns without writing anything: no CAS and no counter, so
+  duplicates do not contend. Only a NEW element pays for its claim: the arena
+  reserve and the slot CAS, and two sequentially-consistent CAS on the in-flight
+  count, one header word every producer of the chain shares. The table is
+  bounded by *distinct* elements, not *events*. A probe storm (the same path
+  stat'd thousands of times) collapses, so backpressure never arises — no
+  producer ever blocks, and the consumer never drains a queue (its one wait is
+  `collectFinal`'s, for inserts already in flight).
 - **Lock-free open-addressed hash table**, linear-probe on collision.
 - **File-backed** (one file per shard, `mmap(MAP_SHARED)`): "persists" == "the
   file exists", decoupled from mapping count, surviving producer death and
@@ -304,9 +312,8 @@ producer then fills: its insert returns `isInserted`, and the element is in
 neither the walk nor any loss counter. So the union that is evidence is taken
 by one operation, `collectFinal(bound)`, in three steps:
 
-1. **Close admission.** Mark the consumer gone, so that every `emit` or
-   `emitNoGrow` that starts afterwards fails with `emConsumerGone` instead of
-   succeeding.
+1. **Close admission.** Mark the consumer gone, so that every insert that
+   starts afterwards fails with `emConsumerGone` instead of succeeding.
 2. **Drain.** Wait, up to `bound`, until no insert that started before the
    close is still in flight: the producer registry shows no live producer and
    the chain's count of inserts in flight, which every insert raises before its
@@ -317,24 +324,8 @@ by one operation, `collectFinal(bound)`, in three steps:
 If the drain does not finish within `bound` (a producer that is still alive,
 or one the registry does not track), step 3 still runs and returns
 `complete = false`: the caller reports the evidence as incomplete
-(`mcIncomplete`), never as final. An `emit` or `emitNoGrow` that returned
-`emInserted` is therefore in a complete result, and an incomplete result says
-so.
-
-Admission is checked by the producer, after it has raised the in-flight count:
-`emit` and `emitNoGrow` (and, on the core API, `insertIfConsumerAlive` and
-`insertNoGrowIfConsumerAlive`) raise the count, then read the consumer's
-liveness token, and refuse with `emConsumerGone` if the consumer is gone.
-`collectFinal` marks the consumer gone, then reads the count. Both pairs are
-`seq_cst`, so at least one side sees the other: either the insert is refused,
-or the drain sees it in flight and waits for it. The plain core `insert` and
-`insertNoGrow` do not check admission, so they are not refused after the close,
-but they are counted in flight like the others. The count is a word in shard0's
-header, stamped with the chain's generation, so an insert that dies in flight
-holds only its own action's drain (until the bound), never the next action's.
-`collectFinal` is the consumer's call: from a handle that is not the consumer,
-or one that is no longer available, it changes nothing and returns an empty
-result with `complete = false`.
+(`mcIncomplete`), never as final. An insert that returned `isInserted` is
+therefore in a complete result, and an incomplete result says so.
 
 ## Reset and recycling
 
@@ -535,8 +526,9 @@ insert under the new generation. So the check is bracketed by a **seal**. Reset
 stores the seal and then scans the registry; an attaching producer claims its
 registry entry and then reads the seal, backing out if it is set. That is a
 store-buffer (Dekker) shape, and "neither side sees the other" is permitted by
-release/acquire AND by x86-TSO — so those four accesses, and only those four,
-are sequentially consistent. Removing the seal from the model violates the
+release/acquire AND by x86-TSO — so those four accesses are sequentially
+consistent, as are the four of the admission handshake behind the final union,
+the library's other store-buffer pair. Removing the seal from the model violates the
 no-cross-generation-leakage invariant; downgrading it to release/acquire in the
 C11 core reproduces the leak on real x86-64 hardware.
 
@@ -611,7 +603,8 @@ files; the same twelve without it link **48** (`pool_stops_growing_after_warmup`
 asserts both, in the same run, so the saving is a measurement and not a claim).
 
 **The pool owns reset, structurally.** A `SetLease` has no public constructor,
-exposes only the action's READ surface (no `reset`, no `finish`, no
+exposes only the action's read surface plus `collectFinal`, which closes
+admission for that action and drains it (no `reset`, no `finish`, no
 `markConsumerGone`), and cannot be copied (`=copy` is an error, so a lease
 released twice is a compile error rather than two actions sharing one chain).
 `acquire` cuts a lease from an idle chain only when `reset` returned `rsReset`,

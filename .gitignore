@@ -8,6 +8,7 @@ nimcache/
 tests/test_shm_gset
 tests/test_shm_gset_hooks
 tests/test_shm_gset_transport
+tests/test_shm_gset_final_union
 tests/test_generation_publisher
 tests/test_shm_gset_lf5
 tests/test_shm_gset_reaper_identity

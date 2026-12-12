@@ -5,7 +5,8 @@
 ## bytes. It is io-mon's lossless dependency-capture transport: a structure that
 ## DEDUPLICATES AT THE SOURCE so a probe storm (the same path stat'd thousands
 ## of times) collapses to *distinct* elements, making backpressure moot
-## (re-observing an element is one CAS that finds it present).
+## (re-observing an element is a probe that finds it present and writes
+## nothing).
 ##
 ## The LF-n requirement labels used throughout (LF-1 loss-freedom, LF-2 fail
 ## fast without a consumer, LF-4 no hang against a dead consumer, LF-5 oversize
@@ -14,9 +15,12 @@
 ## MODEL — a state-based (convergent) CRDT: a bounded join-semilattice under
 ## UNION. Insert is idempotent; nothing is ever deleted; merge is set union and
 ## therefore order-independent. **Pure membership**: the only shared-memory
-## mutation is an idempotent slot-claim (CAS an empty slot to an element-record
-## offset). There is NO per-element mutable value and NO atomic value RMW, so the
-## lost-update / join-on-a-live-slot race class does not exist.
+## mutation of the set itself is an idempotent slot-claim (CAS an empty slot to
+## an element-record offset). There is NO per-element mutable value, so the
+## lost-update / join-on-a-live-slot race class does not exist. The counters
+## around a claim (arena bump, occupancy, loss, inserts in flight) are atomic
+## read-modify-writes on shard0's header, made only by an insert that claims or
+## loses an element, never by a duplicate.
 ##
 ## IMPLEMENTATION — a lock-free open-addressed hash table, **file-backed** (one
 ## file per shard, `mmap(MAP_SHARED)`; "persists" == "the file exists",
@@ -683,8 +687,9 @@ when shmGSetSupported:
   # then reads the consumer-liveness token. In both, the outcome "neither sees
   # the other" is permitted by acquire/release AND by x86-TSO; only a total
   # order over the four accesses forbids it. The first costs once per attach
-  # and once per reset. The second is on the insert path: every insert raises
-  # and lowers the in-flight count (two CAS on shard0's header).
+  # and once per reset. The second is on the insert path, but only for an
+  # insert that claims a slot or sets a loss marker: it raises and lowers the
+  # in-flight count (two CAS on shard0's header). A duplicate touches neither.
   proc loadU64Seq(base: ShmBase; off: int): uint64 {.inline.} =
     atomicLoadN(atField(base, off, uint64), ATOMIC_SEQ_CST)
   proc storeU64Seq(base: ShmBase; off: int; v: uint64) {.inline.} =
@@ -1130,18 +1135,28 @@ when shmGSetSupported:
 
   # --- inserts in flight (the admission / drain handshake) -------------------
   #
-  # `collectFinal` reads the union only after every insert that started before
-  # admission closed has finished. Each insert says it is running in shard0's
-  # in-flight word (`ShOffInsertsInFlight`): raised before its reserve, lowered
-  # after its publish or its failure. The word is GENERATION-STAMPED like the
-  # other counters, so a producer that dies between the two costs only the
-  # generation it died in: `reset` need not touch the word, the next generation
-  # reads it as zero, and a lower that finds another generation's stamp does
-  # nothing instead of taking the new generation's count below its raises.
-  # The lower that takes the count to zero clears the whole word, stamp
-  # included: zero reads "none in flight" under every generation (none is 0),
-  # and a quiescent chain's header stays byte-for-byte what it was before the
-  # word existed, which the frozen on-disk digests pin.
+  # `collectFinal` reads the union only after every insert that could still
+  # change it has finished. Such an insert says it is running in shard0's
+  # in-flight word (`ShOffInsertsInFlight`). Only the steps that WRITE are
+  # counted, not the whole call: an insert raises the word when its probe has
+  # found an empty slot, just before the arena reserve, and lowers it right
+  # after the slot CAS, won or lost, or after a failed reserve. A probe that
+  # finds the element already present writes nothing and never touches the
+  # word, so duplicates (most inserts, for a dependency set) cost no shared
+  # read-modify-write. A loss marker (`lossMarker`: saturation, a newest shard
+  # that will not map) is counted the same way, so a drain waits for it and
+  # `growthFailures` read after the drain includes it. Growth (mapping and
+  # linking a new, empty shard) is not counted: it publishes no element.
+  #
+  # The word is GENERATION-STAMPED like the other counters, so a producer that
+  # dies between the two costs only the generation it died in: `reset` need
+  # not touch the word, the next generation reads it as zero, and a lower that
+  # finds another generation's stamp does nothing instead of taking the new
+  # generation's count below its raises. The lower that takes the count to
+  # zero clears the whole word, stamp included: zero reads "none in flight"
+  # under every generation (none is 0), and a quiescent chain's header stays
+  # byte-for-byte what it was before the word existed, which the frozen on-disk
+  # digests pin.
   #
   # Both are SEQ_CST CAS loops, the read-modify-write half of the admission
   # handshake (see `loadU64Seq`). Lock-free, allocation-free and on mapped
@@ -1152,9 +1167,15 @@ when shmGSetSupported:
     while true:
       let stamp = cur shr SlotGenShift
       # A NEWER generation owns the word: this insert read a generation that
-      # has since been recycled, so its slot is unreachable there and the new
-      # generation's drain has nothing to wait for. Rebasing would erase the
-      # new generation's count instead.
+      # has since been recycled. Rebasing would erase the new generation's
+      # count, so it is not counted there. That does NOT make the insert
+      # harmless to the new generation. `reserveArena` rebases the bump
+      # pointer to the generation it was given, and a slot stamped with the
+      # new generation reads as empty to the old one, so a stale insert can
+      # still reserve and publish into the recycled chain's memory. Nothing
+      # here prevents that: `reset` checks the producer registry, not this
+      # word, and an insert through a handle that is no longer registered
+      # (an inherited copy after its owner detached) is invisible to both.
       if stamp > gen: return
       let v = if stamp == gen: cur and SlotOffMask else: 0'u64
       if casU64Seq(base, ShOffInsertsInFlight, cur, packGenStamped(gen, v + 1)):
@@ -1171,6 +1192,30 @@ when shmGSetSupported:
 
   proc insertsInFlight(base: ShmBase; gen: uint64): uint64 {.inline.} =
     genStampedValue(loadU64Seq(base, ShOffInsertsInFlight), gen)
+
+  proc admitted(base: ShmBase; gen: uint64; checked: bool): bool {.inline.} =
+    ## Raise the in-flight count and, for an admission-checked insert, read the
+    ## consumer-liveness token after it, both sequentially consistent: the
+    ## producer half of the admission handshake. Returns false, with the count
+    ## already lowered again, when a checked insert finds the consumer gone. On
+    ## true the caller writes and then lowers.
+    raiseInFlight(base, gen)
+    scheduleHook(spAfterInFlightRaise)
+    if checked and loadU64Seq(base, ShOffConsumerAlive) == 0'u64:
+      lowerInFlight(base, gen)
+      return false
+    true
+
+  proc lossMarker(base: ShmBase; gen: uint64; checked: bool): bool =
+    ## Bump the growth-failure counter for an element that will not reach the
+    ## set, inside the in-flight window, so a drain that is running waits for
+    ## the bump and `growthFailures` read after it includes the loss. Returns
+    ## false, with nothing bumped, when an admission-checked insert finds the
+    ## consumer gone: the insert is then refused, not lost.
+    if not admitted(base, gen, checked): return false
+    bumpGenStamped(base, ShOffGrowthFailed, gen, 1)
+    lowerInFlight(base, gen)
+    true
 
   proc noteUnmappableShard[K](s: var ShmGSetT[K]; k: int) =
     ## A READER WALK calls this for a shard it is about to skip, immediately
@@ -1208,10 +1253,14 @@ when shmGSetSupported:
     if gen == GenerationNone: return
     bumpGenStamped(s.shards[0].base, ShOffGrowthFailed, gen, 1)
 
-  type InsertShardResult = enum siInserted, siExists, siNeedGrow
+  type InsertShardResult = enum siInserted, siExists, siNeedGrow, siConsumerGone
 
   proc insertIntoShard(K: typedesc; sm: var ShardMap; blob: openArray[byte];
-      keyHash, ifp, gen: uint64): InsertShardResult =
+      keyHash, ifp, gen: uint64; h0: ShmBase;
+      checked: bool): InsertShardResult =
+    ## Probe the shard and claim a slot. `h0` is shard0's base, which holds the
+    ## in-flight word and the liveness token; `checked` makes the claim
+    ## admission-checked (`siConsumerGone` when the consumer has closed it).
     let base = sm.base
     let cap = sm.cap
     let mask = uint64(cap - 1)
@@ -1229,9 +1278,16 @@ when shmGSetSupported:
         # idempotent slot-claim). The CAS expects the exact stale value observed,
         # so a stale slot is recycled in place with no extra step and two racing
         # producers still have exactly one winner.
+        #
+        # From here to the slot CAS the insert WRITES, so it is counted in
+        # flight, and a checked insert reads the liveness token after the raise
+        # (see `admitted`). This runs again for every empty slot the probe
+        # reaches after a lost CAS.
+        if not admitted(h0, gen, checked): return siConsumerGone
         let recSize = alignUp(ArenaRecHdr + blob.len, 8)
         let aoff = reserveArena(base, gen, recSize, sm.arenaCap)
         if aoff < 0:
+          lowerInFlight(h0, gen)
           return siNeedGrow          # arena exhausted -> shard, never drop
         let absOff = sm.arenaOff + aoff
         storeU64Relaxed(base, absOff + ArenaRecFp, ifp)
@@ -1244,8 +1300,10 @@ when shmGSetSupported:
         if casU64(base, slotOff, expected, packSlotEntry(gen, absOff)):
           scheduleHook(spAfterSlotCas)
           bumpGenStamped(base, ShOffOccupied, gen, 1)
+          lowerInFlight(h0, gen)
           return siInserted
         scheduleHook(spAfterSlotCas)
+        lowerInFlight(h0, gen)       # lost: nothing of ours was published
         # Lost the slot to a racer; `expected` now holds the winner's entry. If
         # it is our element, we are a duplicate (our arena bytes are wasted —
         # bounded, reclaimed by the next generation). A winner stamped with an
@@ -1399,12 +1457,13 @@ when shmGSetSupported:
       gen: uint64): bool =
     ## Append a new, larger shard at index `expectedN` (or observe that someone
     ## else already did). Returns false only when growth itself fails (OOM, or
-    ## the `MaxShardBytes` cap) — the SIGNALLED saturation case.
+    ## the `MaxShardBytes` cap) — the SIGNALLED saturation case. The caller
+    ## signals it: `lossMarker` when an element is lost with it, a plain bump
+    ## when none is.
     if chainCount(s) > expectedN: return true    # already grew
     let newCap = full.cap * GrowthFactor
     let newArenaCap = full.arenaCap * GrowthFactor
     if not appendShardFile(s, expectedN, newCap, newArenaCap):
-      bumpGenStamped(s.shards[0].base, ShOffGrowthFailed, gen, 1)
       return false
     bumpChainCountTo(s, expectedN + 1)
     return true
@@ -1729,11 +1788,15 @@ when shmGSetSupported:
     let span = primaryKeySpan(K, blob)
     hashKey(K, blob.toOpenArray(span.a, span.b))
 
-  proc insertAt[K](s: var ShmGSetT[K]; blob: openArray[byte];
-      gen: uint64): InsertStatus =
-    ## The body of `insert`, under the generation its caller read once and
-    ## counted the insert in flight under.
+  proc insertAt[K](s: var ShmGSetT[K]; blob: openArray[byte]; gen: uint64;
+      checked: bool; gone: var bool): InsertStatus =
+    ## The body of `insert` and `insertIfConsumerAlive`, under the generation
+    ## its caller read once. Every write it makes is counted in flight
+    ## (`admitted`); with `checked` each count is followed by a read of the
+    ## liveness token, and a gone consumer ends the call with `gone` set and
+    ## `isUnavailable`, nothing published.
     mixin primaryKeySpan, hashKey, identityFp
+    let h0 = s.shards[0].base
     let span = primaryKeySpan(K, blob)
     let keyHash = hashKey(K, blob.toOpenArray(span.a, span.b))
     let ifp = identityFp(K, blob, keyHash)
@@ -1748,7 +1811,9 @@ when shmGSetSupported:
         # saturation as a failed growth — counted, never silent. Without the
         # bump a consumer would keep honouring completeness claims for a set
         # that is missing every element inserted from here on.
-        bumpGenStamped(s.shards[0].base, ShOffGrowthFailed, gen, 1)
+        if not lossMarker(h0, gen, checked):
+          gone = true
+          return isUnavailable
         return isSaturated
       if newestIdx > 0 and s.shards[newestIdx].isDrained:
         # Readers skip a drained shard, so an element placed here would be
@@ -1765,21 +1830,38 @@ when shmGSetSupported:
         # insert that read the count, and then lost the processor while the
         # chain grew and a flattener drained this shard, still places its
         # element here. See `markShardDrained`.
-        bumpGenStamped(s.shards[0].base, ShOffGrowthFailed, gen, 1)
+        #
+        # The damage predates this call, so it is signalled whether or not the
+        # consumer is still admitting (counted in flight, never refused).
+        discard lossMarker(h0, gen, checked = false)
         if not growNewest(s, n, s.shards[newestIdx], gen):
+          if not lossMarker(h0, gen, checked):
+            gone = true
+            return isUnavailable
           return isSaturated
         continue
-      case insertIntoShard(K, s.shards[newestIdx], blob, keyHash, ifp, gen)
+      case insertIntoShard(K, s.shards[newestIdx], blob, keyHash, ifp, gen,
+          h0, checked)
       of siInserted:
         if shouldGrow(s.shards[newestIdx], gen) and chainCount(s) == n:
-          discard growNewest(s, n, s.shards[newestIdx], gen)
+          # Proactive growth for the NEXT inserts: this element is already
+          # published, so a failure loses nothing and is counted plainly.
+          if not growNewest(s, n, s.shards[newestIdx], gen):
+            bumpGenStamped(h0, ShOffGrowthFailed, gen, 1)
         return isInserted
       of siExists:
         return isExists
+      of siConsumerGone:
+        gone = true
+        return isUnavailable
       of siNeedGrow:
         if not growNewest(s, n, s.shards[newestIdx], gen):
+          if not lossMarker(h0, gen, checked):
+            gone = true
+            return isUnavailable
           return isSaturated
-        # loop: retry into the (now) newest shard — never drop.
+        # loop: retry into the (now) newest shard — never drop. The retry's
+        # claim is counted, and a checked one reads the token, again.
 
   proc insert*[K](s: var ShmGSetT[K]; blob: openArray[byte]): InsertStatus =
     ## Idempotent multi-producer insert. Re-observing an element is a no-op
@@ -1801,8 +1883,9 @@ when shmGSetSupported:
     ## "already present?" answer (e.g. to skip an insert entirely) reads it with
     ## `withPrimaryKey` first — a pure read over mapped memory.
     ##
-    ## The insert is counted in flight from before its reserve until after its
-    ## publish or failure, so `collectFinal` waits for it. It does NOT read the
+    ## The steps that write (a slot claim, a loss marker) are counted in
+    ## flight, so `collectFinal` waits for one that is running; a duplicate,
+    ## which writes nothing, is not counted. It does NOT read the
     ## consumer-liveness token: an insert that starts after `collectFinal`
     ## closed admission is not refused here. `insertIfConsumerAlive` is the
     ## admission-checked form (`transport.emit`).
@@ -1813,28 +1896,33 @@ when shmGSetSupported:
     # handle.
     let gen = currentGeneration(s)
     if gen == GenerationNone: return isUnavailable
-    let b = s.shards[0].base
-    raiseInFlight(b, gen)
-    try:
-      result = insertAt(s, blob, gen)
-    finally:
-      lowerInFlight(b, gen)
+    var gone = false
+    insertAt(s, blob, gen, checked = false, gone)
 
   proc insertIfConsumerAlive*[K](s: var ShmGSetT[K]; blob: openArray[byte];
       consumerGone: var bool): InsertStatus =
     ## `insert` behind the ADMISSION check that `collectFinal` closes; the
-    ## insert path of `transport.emit`.
+    ## insert path of `transport.emit`. A refusal returns `isUnavailable` and
+    ## sets `consumerGone`; nothing is published.
     ##
-    ## It raises the chain's in-flight count FIRST and only then reads the
-    ## consumer-liveness token, both sequentially consistent, while
-    ## `collectFinal` stores "gone" first and only then reads the count. In any
-    ## interleaving one side sees the other: either this read sees "gone", and
-    ## the insert is refused (`consumerGone` is set, the count is lowered and
-    ## nothing is published), or the consumer's drain sees the raise and waits
-    ## for the lower. So an insert this call admits is never published behind a
-    ## final union that reports itself complete. Checking the token BEFORE
-    ## raising the count would not give that: the consumer could close, find
-    ## the count zero and read the union between the check and the raise.
+    ## Each step that writes (a slot claim, a loss marker) raises the chain's
+    ## in-flight count FIRST and only then reads the consumer-liveness token,
+    ## both sequentially consistent, while `collectFinal` stores "gone" first
+    ## and only then reads the count. In any interleaving one side sees the
+    ## other: either this read sees "gone", and the step is refused (the count
+    ## is lowered and nothing is published), or the consumer's drain sees the
+    ## raise and waits for the lower, which follows the slot CAS. So an insert
+    ## this call admits is never published behind a final union that reports
+    ## itself complete. Checking the token BEFORE raising the count would not
+    ## give that: the consumer could close, find the count zero and read the
+    ## union between the check and the raise. The check runs again after every
+    ## raise, including the retry after a growth, because the consumer may
+    ## close between them.
+    ##
+    ## The token is also read once, with acquire, before the probe, so a late
+    ## call is refused even when its element is already present (a duplicate
+    ## writes nothing and would otherwise return `isExists`). That read is not
+    ## part of the handshake.
     ##
     ## A chain with no live generation reads as a gone consumer, as
     ## `consumerAlive` reports it. `isUnavailable` with `consumerGone` false is
@@ -1844,32 +1932,31 @@ when shmGSetSupported:
       return isUnavailable
     let b = s.shards[0].base
     let gen = headerGeneration(b)          # FIRST, as in `consumerAlive`
-    if gen == GenerationNone:
+    if gen == GenerationNone or loadU64Acquire(b, ShOffConsumerAlive) == 0'u64:
       consumerGone = true
       return isUnavailable
-    raiseInFlight(b, gen)
-    if loadU64Seq(b, ShOffConsumerAlive) == 0'u64:
-      lowerInFlight(b, gen)
-      consumerGone = true
-      return isUnavailable
-    try:
-      result = insertAt(s, blob, gen)
-    finally:
-      lowerInFlight(b, gen)
+    insertAt(s, blob, gen, checked = true, consumerGone)
 
   proc insertNoGrowAt(K: typedesc; sm: var ShardMap; blob: openArray[byte];
-      gen: uint64): InsertStatus =
-    ## The body of `insertNoGrow`: shard0 only, never grows. Async-signal-safe.
+      gen: uint64; checked: bool; gone: var bool): InsertStatus =
+    ## The body of `insertNoGrow` and `insertNoGrowIfConsumerAlive`: shard0
+    ## only, never grows. Async-signal-safe. Writes are counted in flight and,
+    ## with `checked`, admission-checked, as in `insertAt`.
     mixin primaryKeySpan, hashKey, identityFp
     if not sm.isDrained:
       let span = primaryKeySpan(K, blob)
       let keyHash = hashKey(K, blob.toOpenArray(span.a, span.b))
       let ifp = identityFp(K, blob, keyHash)
-      case insertIntoShard(K, sm, blob, keyHash, ifp, gen)
+      case insertIntoShard(K, sm, blob, keyHash, ifp, gen, sm.base, checked)
       of siInserted: return isInserted
       of siExists: return isExists
+      of siConsumerGone:
+        gone = true
+        return isUnavailable
       of siNeedGrow: discard
-    bumpGenStamped(sm.base, ShOffGrowthFailed, gen, 1)
+    if not lossMarker(sm.base, gen, checked):
+      gone = true
+      return isUnavailable
     isSaturated
 
   proc insertNoGrow*[K](s: var ShmGSetT[K]; blob: openArray[byte]): InsertStatus =
@@ -1901,38 +1988,37 @@ when shmGSetSupported:
     ## `isSaturated` after bumping the counter, and `isUnavailable` when the
     ## view is not an attached producer (never attached, or detached).
     ##
-    ## Counted in flight like `insert` (two CAS on shard0's header, still
-    ## signal-safe), and like `insert` it does not read the consumer-liveness
-    ## token; `insertNoGrowIfConsumerAlive` is the admission-checked form.
+    ## Its writes are counted in flight like `insert`'s (two CAS on shard0's
+    ## header around a slot claim or a loss marker, still signal-safe), and
+    ## like `insert` it does not read the consumer-liveness token;
+    ## `insertNoGrowIfConsumerAlive` is the admission-checked form.
     if not atomicLoadN(addr s.noGrowReady, ATOMIC_ACQUIRE): return isUnavailable
     var sm = s.noGrowShard0
     if sm.base.isNil: return isUnavailable
     let gen = headerGeneration(sm.base)
     if gen == GenerationNone: return isUnavailable
-    raiseInFlight(sm.base, gen)
-    result = insertNoGrowAt(K, sm, blob, gen)
-    lowerInFlight(sm.base, gen)
+    var gone = false
+    insertNoGrowAt(K, sm, blob, gen, checked = false, gone)
 
   proc insertNoGrowIfConsumerAlive*[K](s: var ShmGSetT[K];
       blob: openArray[byte]; consumerGone: var bool): InsertStatus =
     ## `insertNoGrow` behind the same admission check as
-    ## `insertIfConsumerAlive`, in the same order (raise the in-flight count,
-    ## then read the liveness token, both sequentially consistent), through
-    ## shard0's copied mapping only, so it stays async-signal-safe. The insert
-    ## path of `transport.emitNoGrow`.
+    ## `insertIfConsumerAlive`, in the same order (each write raises the
+    ## in-flight count, then reads the liveness token, both sequentially
+    ## consistent), with the same acquire pre-check for late duplicates,
+    ## through shard0's copied mapping only, so it stays async-signal-safe.
+    ## The insert path of `transport.emitNoGrow`. A chain with no live
+    ## generation reads as a gone consumer here too.
     consumerGone = false
     if not atomicLoadN(addr s.noGrowReady, ATOMIC_ACQUIRE): return isUnavailable
     var sm = s.noGrowShard0
     if sm.base.isNil: return isUnavailable
     let gen = headerGeneration(sm.base)
-    if gen == GenerationNone: return isUnavailable
-    raiseInFlight(sm.base, gen)
-    if loadU64Seq(sm.base, ShOffConsumerAlive) == 0'u64:
-      lowerInFlight(sm.base, gen)
+    if gen == GenerationNone or
+        loadU64Acquire(sm.base, ShOffConsumerAlive) == 0'u64:
       consumerGone = true
       return isUnavailable
-    result = insertNoGrowAt(K, sm, blob, gen)
-    lowerInFlight(sm.base, gen)
+    insertNoGrowAt(K, sm, blob, gen, checked = true, consumerGone)
 
   proc contains*[K](s: var ShmGSetT[K]; blob: openArray[byte]): bool =
     ## Identity membership across the whole chain (probing; the set's elements
@@ -2104,9 +2190,11 @@ when shmGSetSupported:
     except CatchableError: discard
 
   iterator items*[K](s: var ShmGSetT[K]): seq[byte] =
-    ## SINGLE-THREADED reader: union all shards, deduplicated. This is the
-    ## source of truth for the depfile (README "The single-threaded union
-    ## reader"). Union is the G-Set's semilattice join, so duplicates across
+    ## SINGLE-THREADED reader: union all shards, deduplicated (README "The
+    ## single-threaded union reader"). It is the depfile's source of truth only
+    ## as `collectFinal`'s walk, after admission closed and inserts drained:
+    ## while a producer may still be attached, an insert can publish into a
+    ## slot this walk has already passed. Union is the G-Set's semilattice join, so duplicates across
     ## shards and partial/last-shard writes fold cleanly; ordering is irrelevant
     ## (the output is canonicalized).
     ## Shards are visited oldest-first, and a drained shard is skipped — see
@@ -2281,18 +2369,31 @@ when shmGSetSupported:
     ## 2. DRAIN. Wait, up to `bound`, until the producer registry shows no live
     ##    producer (tracked or untracked) and the chain's count of inserts in
     ##    flight is zero. An admitted insert raises that count before it reads
-    ##    the liveness token (`insertIfConsumerAlive`), so one that got past
-    ##    step 1 is seen here and waited for.
+    ##    the liveness token, for every slot claim it makes
+    ##    (`insertIfConsumerAlive`), so one that got past step 1 is seen here
+    ##    and waited for.
     ## 3. UNION. Walk every shard once (`items`) and return the elements, with
     ##    `complete = true` when step 2 finished, and `complete = false` when
     ##    the bound ran out first: a producer that is still alive, one the
     ##    registry does not track, or an insert whose process died before it
-    ##    lowered the count. The union is returned either way, and an
+    ##    lowered the count. It is also `false` when the chain was recycled or
+    ##    retired while the call ran. The union is returned either way, and an
     ##    incomplete one must be reported as incomplete, never as final.
     ##
     ## So an insert that returned `emInserted` is in a complete result, and an
     ## incomplete result says so. `complete` says nothing about saturation:
-    ## read `growthFailures` after the call as well, as for any union.
+    ## read `growthFailures` after the call as well, as for any union. A loss
+    ## marker is counted in flight like a slot claim, so one that a drained
+    ## insert set is already visible there.
+    ##
+    ## `complete = false` can be SPURIOUS: it means "not shown complete", not
+    ## "an element is missing". The registry counts every live process that
+    ## attached a producer view and has not detached it, whether or not it
+    ## will insert again. A producer stopped by a debugger, a zombie that its
+    ## parent has not reaped yet (its pid still answers), and a producer view
+    ## held open in this very process (a test, or a host that attached one for
+    ## its own use) all keep the result incomplete until `bound` runs out.
+    ## A `bound` too short for the producers' exit does the same.
     ##
     ## Admission stays closed afterwards (`finish` or the pool's `release`
     ## follows; only `reset` re-arms it). Consumer-only: on a producer view, or
@@ -2312,30 +2413,50 @@ when shmGSetSupported:
     let b = s.shards[0].base
     let gen = headerGeneration(b)
     if gen == GenerationNone: return FinalUnion(complete: false)
+    # The deadline is computed BEFORE admission closes, so nothing between
+    # the close and the drain can fail. Plain int64 nanoseconds (MonoTime's
+    # comparison operators do not resolve inside this generic when it is
+    # instantiated from another module), saturating: `inNanoseconds` of a
+    # bound past ~292 years would overflow, so such a bound waits forever.
+    const NsPerSec = 1_000_000_000'i64
+    let boundSecs = bound.inSeconds
+    let wait =
+      if boundSecs < 0'i64 or (boundSecs == 0'i64 and bound.inNanoseconds < 0'i64):
+        0'i64
+      elif boundSecs >= high(int64) div NsPerSec - 1: high(int64)
+      else: bound.inNanoseconds
+    let start = getMonoTime().ticks
+    let deadline = if wait > high(int64) - start: high(int64) else: start + wait
+    # A cap on the polls as well as the clock, so a monotonic clock that does
+    # not advance cannot hold the drain past its bound: 64 yields, then one
+    # sleep of at least 1 ms per poll.
+    const YieldPolls = 64
+    let waitMs = wait div 1_000_000'i64
+    let maxPolls = if waitMs >= high(int64) - YieldPolls - 1: high(int64)
+                   else: waitMs + YieldPolls + 1
     # 1. Close admission: the store half of the admission handshake.
     storeU64Seq(b, ShOffConsumerAlive, 0'u64)
     # 2. Drain. Inserts take microseconds, so yield first; a producer that is
     # still attached takes as long as its process does, so then sleep.
-    # Plain int64 nanoseconds: MonoTime's comparison operators do not resolve
-    # inside this generic when it is instantiated from another module.
-    let start = getMonoTime().ticks
-    let wait = max(bound.inNanoseconds, 0'i64)
-    let deadline = if wait > high(int64) - start: high(int64) else: start + wait
     var drained = false
-    var polls = 0
+    var polls = 0'i64
     while true:
       let live = liveProducerCounts(b, reclaim = false)
       if live.tracked == 0 and live.untracked == 0 and
           insertsInFlight(b, gen) == 0'u64:
         drained = true
         break
-      if getMonoTime().ticks >= deadline: break
+      if polls >= maxPolls or getMonoTime().ticks >= deadline: break
       scheduleHook(spFinalDrainPoll)
       inc polls
-      if polls < 64: yieldThread() else: sleep(1)
-    # 3. Union.
+      if polls <= YieldPolls: yieldThread() else: sleep(1)
+    # 3. Union. Read again after the walk: a chain recycled while this ran
+    # (only its owner, this caller, may reset it, so that is a misuse) is not
+    # the chain that was drained, and a RETIRED chain's files may have been
+    # unlinked under the walk, which then skips them as flattened.
     for e in s.items: result.elements.add e
-    result.complete = drained
+    result.complete = drained and headerGeneration(b) == gen and
+      (loadU32Acquire(b, ShOffFlags) and ShFlagChainRetired) == 0'u32
 
   proc shardLayoutRevision*(path: string): int =
     ## The header layout revision of any file, or -1 if it was not written by

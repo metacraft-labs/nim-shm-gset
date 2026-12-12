@@ -21,6 +21,9 @@
 
 import std/times
 import ../shm_gset
+# `collectFinal` takes a `Duration`; re-exported so a host need not import
+# std/times to call it.
+export times.Duration, times.initDuration
 export shm_gset.ShmGSet, shm_gset.IdentityKey
 export shm_gset.AttachFailure, shm_gset.ResetStatus, shm_gset.FinalUnion
 export shm_gset.ShmGSetLayoutRevision, shm_gset.shardLayoutRevision
@@ -47,7 +50,8 @@ type
                            ## that genuinely cannot frame an element.
 
   SetHostT*[K] = object
-    ## Consumer/host-side lifecycle owner (create → path0 → snapshot → detach).
+    ## Consumer/host-side lifecycle owner (create → path0 → `collectFinal` →
+    ## `finish`).
     s: ShmGSetT[K]
 
   SetProducer* = SetProducerT[IdentityKey]
@@ -83,13 +87,15 @@ proc attachFailure*[K](p: SetProducerT[K]): AttachFailure = p.s.attachFailure
 
 proc emit*[K](p: var SetProducerT[K]; blob: openArray[byte]): EmitStatus =
   ## Idempotent, non-blocking, serialization-free insert. Maps the SET's insert
-  ## outcome onto the transport-agnostic `EmitStatus`. A re-observed element is a
-  ## single CAS that finds it present (`emExists`), so backpressure never arises.
+  ## outcome onto the transport-agnostic `EmitStatus`. A re-observed element is
+  ## a probe that finds it present and writes nothing (`emExists`), so
+  ## backpressure never arises.
   ##
   ## Admission-checked (`insertIfConsumerAlive`): once the host has closed
   ## admission (`collectFinal`, `markConsumerGone`, `finish`, the pool's
-  ## `release`) it returns `emConsumerGone` and publishes nothing, and an emit
-  ## admitted before the close is one `collectFinal` waits for.
+  ## `release`) it returns `emConsumerGone` and publishes nothing, a duplicate
+  ## included, and an emit admitted before the close is one `collectFinal`
+  ## waits for.
   if not p.s.available: return emUnavailable
   if p.maxElementBytes > 0 and blob.len > p.maxElementBytes:
     return emOversize
@@ -192,7 +198,9 @@ proc markConsumerGone*[K](h: var SetHostT[K]) =
   ## End the ACTION without ending the host: late producers fast-fail with
   ## `emConsumerGone`, but the chain stays mapped and recyclable. This is the
   ## first half of what `finish` does, split out because recycling needs the
-  ## quiesce without the teardown.
+  ## quiesce without the teardown. It closes admission WITHOUT waiting for an
+  ## emit already admitted, so it is not how the evidence is taken: that is
+  ## `collectFinal`, which closes admission itself and then drains.
   h.s.markConsumerGone()
 
 proc reset*[K](h: var SetHostT[K]; runId: string): ResetStatus =

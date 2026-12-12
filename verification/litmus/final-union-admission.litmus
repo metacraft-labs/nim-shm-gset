@@ -1,0 +1,45 @@
+C final-union-admission
+(*
+ * nim-shm-gset FINAL UNION: the admission / in-flight handshake
+ * (src/shm_gset.nim `collectFinal` vs `admitted`, the step every
+ * admission-checked insert takes before it writes).
+ *
+ * The library's SECOND sequentially-consistent pair (the first is
+ * reset-seal-vs-register), and the same STORE-BUFFER (Dekker) shape:
+ *
+ *   collectFinal: store "consumer gone" into the liveness token, THEN read
+ *                 the count of inserts in flight (drain until it is zero).
+ *   insert:       raise the count of inserts in flight, THEN read the token
+ *                 (lower the count and refuse the insert if it says gone).
+ *
+ * The dangerous outcome is the one where NEITHER side sees the other: the
+ * consumer reads a zero count and takes the union as complete, while the
+ * producer reads "alive" and publishes behind it. Its emit then returns
+ * `emInserted` for an element a complete union does not hold.
+ *
+ * SB is NOT forbidden by release/acquire, and NOT by x86-TSO either; only a
+ * total order over the four accesses forbids it, which is why all four are
+ * `memory_order_seq_cst` (see the RELAXED control).
+ *
+ * The raise is modelled as a plain seq_cst store rather than the CAS loop the
+ * code uses; a successful `compare_exchange` is a read-modify-write with the
+ * same seq_cst store, so the SB shape is identical.
+ *
+ * EXPECTED (x86-TSO, ARMv8, RISCV): "Never" -> Forbidden.
+ *)
+{
+  gone     = 0;
+  inflight = 0;
+}
+
+P0 (atomic_int *gone, atomic_int *inflight) {     /* collectFinal */
+  atomic_store_explicit(gone, 1, memory_order_seq_cst);
+  int r1 = atomic_load_explicit(inflight, memory_order_seq_cst);
+}
+
+P1 (atomic_int *gone, atomic_int *inflight) {     /* admitted insert */
+  atomic_store_explicit(inflight, 1, memory_order_seq_cst);
+  int r2 = atomic_load_explicit(gone, memory_order_seq_cst);
+}
+
+exists (0:r1=0 /\ 1:r2=0)

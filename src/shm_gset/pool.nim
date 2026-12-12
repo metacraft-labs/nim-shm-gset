@@ -595,7 +595,7 @@ proc release*(l: var SetLease) =
   ## `SetLease` has no error channel — so unlike `acquire` (`prForeignProcess`),
   ## `close` (`-1`) and `destroySetPool` (leaves `p` non-nil), a child cannot
   ## learn from the call that it did nothing. `release` is the ONLY one of the
-  ## four with no channel at all. The lease is still marked spent, so the child
+  ## five with no channel at all. The lease is still marked spent, so the child
   ## cannot retry.
   ##
   ## A lease that is DROPPED rather than released is not covered by any of this:
@@ -778,7 +778,7 @@ proc destroySetPool*(p: var SetPool) =
   ##
   ## So: nothing happens and `p` STAYS NON-NIL. Unlike `release`, that is not
   ## silent — `p != nil` after the call is the refusal, and it is the fourth of
-  ## the four distinct refusal channels tabulated in this module's header.
+  ## the five distinct refusal channels tabulated in this module's header.
   ##
   ## FINAL SWEEP. `close` refuses to unlink while a lease is outstanding — it
   ## cannot tell a lease that was dropped from one an action is still writing

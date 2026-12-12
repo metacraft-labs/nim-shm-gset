@@ -3,7 +3,8 @@ C reset-seal-vs-register
  * nim-shm-gset RESET: the seal / producer-registry handshake
  * (src/shm_gset.nim `reset` vs `attachSetT`), verification obligation (a).
  *
- * This is the ONLY sequentially-consistent pair in the library, and it is a
+ * This is one of the library's two sequentially-consistent pairs (the other
+ * closes admission for the final union: final-union-admission), and it is a
  * STORE-BUFFER (Dekker) shape rather than a message-passing one:
  *
  *   reset:    store the seal, THEN scan the producer registry.
@@ -18,7 +19,7 @@ C reset-seal-vs-register
  * SB is NOT forbidden by release/acquire, and it is NOT forbidden by x86-TSO
  * either: the store buffer lets both stores sit unflushed while both loads read
  * the old values. Only a total order over the four accesses forbids it, which is
- * why these four (and only these four) are `memory_order_seq_cst`.
+ * why these four are `memory_order_seq_cst`.
  *
  * `reg` is modelled as a plain seq_cst store rather than the CAS the code uses;
  * a successful `compare_exchange` is a read-modify-write with the same seq_cst

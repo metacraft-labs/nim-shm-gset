@@ -126,10 +126,10 @@ suite now runs NATIVELY ON WINDOWS as well, so the count is per-platform:
 
 | platform | `[OK]` | `[FAILED]` | `[SKIPPED]` | not-applicable |
 |---|---|---|---|---|
-| Linux x86-64 (re-measured 2026-11-29) | 151, of which 3 are `EXPECTED FAILURE` cases | 0 | 0 | 0 |
+| Linux x86-64 (counted 2026-12-12) | 177, of which 2 are `EXPECTED FAILURE` cases (176 measured: the soak's recycle oracle failed in that run, as it does at 432d98f, before any of the final-union changes) | 0 | 0 | 0 |
 | Windows x86-64 (2026-09-14, not re-measured since) | 112 | 0 | 0 | 3 |
 
-Three of the Linux `[OK]` lines are known defects held as strict expected
+Two of the Linux `[OK]` lines are known defects held as strict expected
 failures (`tests/expected_failure.nim`): each asserts the fixed behaviour,
 reports `[OK] EXPECTED FAILURE: <name>` while the defect is present, and
 fails with `UNEXPECTED PASS` once it is fixed.
@@ -280,8 +280,9 @@ Three things this settles that nothing else in the repo did:
    the same C source, the same bug, invisible on the machine this repo is
    developed on. That asymmetry is now demonstrated rather than asserted.
 3. The seal/registry handshake's release/acquire downgrade is allowed on **every
-   model including x86-TSO**, which is why those four accesses (and only those)
-   are `seq_cst`.
+   model including x86-TSO**, which is why those four accesses are `seq_cst`
+   (as are the four of the final union's admission handshake, the same shape:
+   `final-union-admission.litmus`).
 
 These eleven are hand-written, so they were MUTATION-CHECKED rather than
 trusted — each mutation on a scratch copy, none of them shipped:
@@ -571,7 +572,9 @@ The reset/recycling litmus additions, and what each pins:
 | `reset-rearm-publish-RELAXED-control.litmus` | MP, relaxed | Allowed on aarch64/riscv — the shipped release/acquire is load-bearing. |
 | `reset-runid-stamp.litmus` | MP, release→acquire | the alternating runId slot is fully written before the generation that selects it. Forbidden. |
 | `reset-seal-vs-register.litmus` | **SB (Dekker), seq_cst** | reset and an attaching producer cannot both miss each other. Forbidden. |
-| `reset-seal-vs-register-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86** — which is why this pair alone is `seq_cst`. |
+| `reset-seal-vs-register-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86** — which is why this pair is `seq_cst`. |
+| `final-union-admission.litmus` | **SB (Dekker), seq_cst** | `collectFinal` (close admission, then read the in-flight count) and an admitted insert (raise the count, then read the liveness token) cannot both miss each other. Forbidden. |
+| `final-union-admission-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86**: the second `seq_cst` pair, for the same reason as the first. |
 
 The `C` litmus tests encode the exact release→acquire message-passing shape of
 every publish pair: slot publish, arena-offset follow, header-magic attach,

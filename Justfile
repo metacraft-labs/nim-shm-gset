@@ -34,15 +34,18 @@ nim_flags := "--hints:off --threads:on --warning:BareExcept:off --path:src --pat
 #
 # THE COUNT IS NOW PER-PLATFORM, because the suite runs natively on Windows too:
 #
-#   Linux   x86-64   151 [OK]  0 [FAILED]  0 [SKIPPED]  (re-measured 2026-11-29)
-#                    of which 3 are `[OK] EXPECTED FAILURE: ...` cases
+#   Linux   x86-64   177 [OK]  0 [FAILED]  0 [SKIPPED]  (counted 2026-12-12)
+#                    of which 2 are `[OK] EXPECTED FAILURE: ...` cases.
+#                    176 of them were measured: the soak's recycle oracle
+#                    (the 177th) failed in that run, as it does at 432d98f,
+#                    before any of the final-union changes.
 #   Windows x86-64   112 [OK]  0 [FAILED]  0 [SKIPPED]  + 3 NOT-APPLICABLE
 #                    (2026-09-14; NOT re-measured since)
 #
 # The Linux count was already 130 before the `emitNoGrow` cases (+6) were
 # added, so the reconciliation below describes the 2026-09-14 counts only.
 #
-# THREE [OK] LINES ARE KNOWN DEFECTS, NOT PASSES. A case written with
+# TWO [OK] LINES ARE KNOWN DEFECTS, NOT PASSES. A case written with
 # `expectedFailure` (tests/expected_failure.nim) asserts the FIXED behaviour
 # with `checkFixed`; it reports `[OK] EXPECTED FAILURE: <name>` while the
 # defect is present and turns `[FAILED]` with `UNEXPECTED PASS` when the
@@ -122,10 +125,12 @@ test: check-no-private-references check-runner-parity
     nim c -r {{nim_flags}} tests/test_nimcache_is_worktree_local.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_platform.nim
     nim c -r {{nim_flags}} tests/test_shm_gset.nim
+    nim c -r {{nim_flags}} tests/test_shm_gset_transport.nim
     # -d:shmGSetScheduleHooks is REQUIRED: the final-union (LF-1) cases pause an
-    # admitted emit through the schedule hooks, and the file refuses to compile
-    # without the flag rather than run weaker. Must stay in step with the nimble task.
-    nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_shm_gset_transport.nim
+    # insert or the drain through the schedule hooks, and the file refuses to
+    # compile without the flag rather than run weaker. Must stay in step with
+    # the nimble task.
+    nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_shm_gset_final_union.nim
     nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_generation_publisher.nim
     nim c -r {{nim_flags}} tests/test_producer_policy_word.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_lf5.nim

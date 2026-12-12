@@ -77,6 +77,14 @@ type
     # every earlier point keeps its ordinal.
     spFinalDrainPoll      ## admission is closed and the chain is not yet
                           ## quiescent; about to wait and look again
+    # --- admission seam ---
+    # Fires in an insert that found an empty slot, right after it raised the
+    # chain's in-flight count and before an admission-checked insert reads the
+    # consumer-liveness token. It is how a test takes the final union exactly
+    # between the two halves of the producer's side of the handshake.
+    # Appended so every earlier point keeps its ordinal.
+    spAfterInFlightRaise  ## counted in flight; about to read the liveness
+                          ## token (admission-checked forms) and reserve
 
   ScheduleHook* = proc (point: SchedulePoint) {.gcsafe, raises: [].}
 
