@@ -18,7 +18,7 @@ sha256sum "$source_unit" "$root/src/shm_gset/generation_publisher.h" \
 # Explicit RC11, with auto-detection disabled so the tool cannot silently
 # substitute its RA model for the binding/contention cases. fno-builtin only
 # prevents synthesized libc intrinsics; no assertion or atomic is suppressed.
-for case_id in 0 1 2 3 4 5 6; do
+for case_id in 0 1 2 3 4 5 6 7; do
   genmc --rc11 -disable-mm-detector -unroll=8 -- -std=c11 -fno-builtin -DCASE="$case_id" \
     "$driver" > "$results/model-$case_id.log" 2>&1
   grep -q 'No errors were detected' "$results/model-$case_id.log"

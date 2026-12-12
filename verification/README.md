@@ -39,14 +39,18 @@ nix develop /path/to/nim-shm-gset --ignore-environment --command \
 
 `core/generation_publisher_driver.c` includes the actual shipped
 `src/shm_gset/generation_publisher.c`; it does not transcribe the algorithm.
-Seven finite workloads cover publication/reader ordering, concurrent publishers,
+Eight finite workloads cover publication/reader ordering, concurrent publishers,
 forced reset, competing storage claims, and both delayed old-generation CAS
 boundaries (an old mark remaining historical and a newer mark resisting an
 old CAS), plus concurrent arm versus publication of the prepared pointers and
-captured generation. Production registration excludes those forced resets;
-the forced workloads test monotonicity and status reporting independently of that
-exclusion. The existing reset model and the real raw/typed-host refusal tests
-cover the unchanged registration/seal handshake.
+captured generation. The liveness token holds the generation it admits, so a
+forced reset arms it for the new generation before committing that generation,
+as `reset` does; the eighth workload checks that a publisher of the old
+generation is refused by a token already armed for the next one. Production
+registration excludes those forced resets; the forced workloads test
+monotonicity and status reporting independently of that exclusion. The existing
+reset model and the real raw/typed-host refusal tests cover the unchanged
+registration/seal handshake.
 
 The runner explicitly selects **RC11** and disables GenMC's automatic model
 detector so it cannot substitute RA on the binding/contention workloads.
