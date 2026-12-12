@@ -153,6 +153,27 @@ proc inheritedLossMarker(args: seq[string]) =
   exitChild(if st == isSaturated: 0 else: 10 + ord(st))
 
 registerChildRole("inheritedLossMarker", inheritedLossMarker)
+
+proc inheritedStaleEmit(args: seq[string]) =
+  ## POSIX fork only: `emit` `args[3]` through the INHERITED handle, paused at
+  ## the seam `args[2]` names until `args[1]` appears: "beforeRaise" (the
+  ## generation and the token read, not yet counted in flight),
+  ## "beforeReserve" (admitted and counted, about to reserve) or
+  ## "afterReserve" (arena bytes reserved, record not yet written). Exits 0 on
+  ## emInserted, `10 + ord(status)` otherwise.
+  gPausedFile = args[0]
+  gReleaseWaitFile = args[1]
+  gPausePoint =
+    case args[2]
+    of "beforeRaise": spBeforeInFlightRaise
+    of "beforeReserve": spBeforeArenaReserve
+    else: spAfterArenaReserve
+  setScheduleHook(pauseUntilReleased)
+  let st = gInherited.emit(bytesOf(args[3]))
+  setScheduleHook(nil)
+  exitChild(if st == emInserted: 0 else: 10 + ord(st))
+
+registerChildRole("inheritedStaleEmit", inheritedStaleEmit)
 xprocChildEntry()
 
 # --- hooks the consumer side runs -------------------------------------------
@@ -204,6 +225,20 @@ proc releaseChildOnDrainPoll(p: SchedulePoint) {.gcsafe, raises: [].} =
         writeFile(gReleaseFile, "")
       except CatchableError:
         discard
+
+# The producer side of the in-drain refusal case: the first time the drain has
+# to wait, emit once (refused) and detach, as a producer that is finishing
+# while the host closes would.
+var gDrainProducer: SetProducer
+var gDrainEmitStatus: EmitStatus
+var gDrainEmitDone: bool
+
+proc emitAndDetachOnDrainPoll(p: SchedulePoint) {.gcsafe, raises: [].} =
+  if p == spFinalDrainPoll and not gDrainEmitDone:
+    gDrainEmitDone = true
+    {.cast(gcsafe).}:
+      gDrainEmitStatus = gDrainProducer.emit(bytesOf("refused/in/drain"))
+      gDrainProducer.detach()
 
 proc waitForFile(path: string): bool =
   var waitedMs = 0
@@ -293,14 +328,60 @@ suite "the final union and a producer that is still attached (LF-1)":
     check not final.complete
     check waited >= drainBound
     check namesOf(final) == toHashSet(deps)
-    # Admission is closed on both emit paths, and the producer is still there.
-    check pr.emit(bytesOf("after/the/bound")) == emConsumerGone
-    check pr.emitNoGrow(bytesOf("after/the/bound/no-grow")) == emConsumerGone
     check host.attachedProducers == 1
     pr.detach()
     let again = host.collectFinal(drainBound)
     check again.complete
     check namesOf(again) == toHashSet(deps)
+    host.finish()
+
+  test "an emit refused after the close leaves the union incomplete":
+    # The producer is still attached when the bound runs out and emits on
+    # both paths. Admission is closed, so both are refused, and both elements
+    # are missing from every union of this generation: the next one, taken
+    # once the producer has gone and with nothing in flight, says so.
+    let dir = freshDir("refused")
+    defer: removeDir(dir)
+    var host = startHost(dir, "edge", shard0Cap = lateCap)
+    check host.available
+    var pr = attachProducer(host.path0)
+    check pr.available
+    let deps = depNames()
+    for d in deps: check pr.emit(bytesOf(d)) == emInserted
+    let final = host.collectFinal(drainBound)
+    check not final.complete
+    check pr.emit(bytesOf("after/the/bound")) == emConsumerGone
+    check pr.emitNoGrow(bytesOf("after/the/bound/no-grow")) == emConsumerGone
+    check host.attachedProducers == 1
+    pr.detach()
+    let again = host.collectFinal(drainBound)
+    check not again.complete
+    check namesOf(again) == toHashSet(deps)
+    host.finish()
+
+  test "an emit refused while the consumer drains makes that union incomplete":
+    # The producer is attached when admission closes, so the drain waits for
+    # it. From inside the wait it emits once more (refused: admission is
+    # closed) and detaches. The drain then finishes, and the union it returns
+    # must not call itself complete: the refused element is not in it.
+    let dir = freshDir("refused-in-drain")
+    defer: removeDir(dir)
+    var host = startHost(dir, "edge", shard0Cap = lateCap)
+    check host.available
+    gDrainProducer = attachProducer(host.path0)
+    check gDrainProducer.available
+    let deps = depNames()
+    for d in deps: check gDrainProducer.emit(bytesOf(d)) == emInserted
+    gDrainEmitStatus = emInserted
+    gDrainEmitDone = false
+    setScheduleHook(emitAndDetachOnDrainPoll)
+    let final = host.collectFinal(initDuration(seconds = 10))
+    setScheduleHook(nil)
+    check gDrainEmitDone
+    check gDrainEmitStatus == emConsumerGone
+    check host.attachedProducers == 0
+    check not final.complete
+    check namesOf(final) == toHashSet(deps)
     host.finish()
 
   test "a retired chain's final union is not called complete":
@@ -468,8 +549,14 @@ suite "admission: what the drain waits for, and what it refuses":
     check gone
     check not gFinalUnion.complete         # the raise was seen
     check late notin namesOf(s)            # and nothing was published
+    # The refusal lowered the count and was counted as a refusal: the next
+    # union does not wait, and it is incomplete because `late` is missing.
+    check s.admissionCountsForTest.inFlight == 0'u64
+    check s.admissionCountsForTest.refused == 1'u64
+    let t0 = getMonoTime()
     let again = s.collectFinal(drainBound)
-    check again.complete                   # the refusal lowered the count
+    check getMonoTime() - t0 < drainBound
+    check not again.complete
     s.detach()
 
   test "an insert that grows reads the token again before it claims in the new shard":
@@ -659,6 +746,124 @@ suite "admission: what the drain waits for, and what it refuses":
       let final = host.collectFinal(drainBound)
       check final.complete
       check namesOf(final) == toHashSet(["next/action"])
+      host.finish()
+
+suite "an insert that read the generation before a recycle":
+  # `reset` checks the producer registry and does not wait for inserts in
+  # flight, and a forked child that emits through the handle it INHERITED is
+  # in no registry. Each case holds such an emit at one point of its insert
+  # while the consumer takes the action's (incomplete or complete) union,
+  # recycles the chain and lets the next action insert; then it releases the
+  # emit. Whatever the emit does then, the next action's union must hold
+  # exactly the next action's elements.
+  const staleCases = [
+    "an emit admitted before a recycle and paused before its reserve writes nothing",
+    "an emit that reserved before a recycle writes only bytes the next action does not use",
+    "an emit that read the generation before a recycle is refused when it is counted after it"]
+  when not defined(posix):
+    for name in staleCases:
+      notApplicableHere(name,
+        "the producer is a forked child emitting through the handle it " &
+        "INHERITED, so the registry has no entry for it; a spawned Windows " &
+        "child must attach, which registers it, and then `reset` refuses.")
+  else:
+    proc staleChild(dir, point, element: string; kid: var Child): bool =
+      ## Fork the stale emitter and wait until it is paused at `point`; then
+      ## detach the parent's copy, so no registry entry is left for it.
+      let paused = dir / "child-paused"
+      kid = startChild("inheritedStaleEmit", paused, dir / "child-release",
+        point, element)
+      result = waitForFile(paused)
+      gInherited.detach()
+
+    test staleCases[0]:
+      # Admitted and counted under generation G, paused before its arena
+      # reserve. G's union is incomplete (the count shows it). After the
+      # recycle the next action inserts `x/dep`; the emit then resumes, finds
+      # the bump pointer carries G+1, and writes nothing. Before, its reserve
+      # rebased the pointer back to G and its record overwrote `x/dep`'s: the
+      # next union came back complete holding `late/dep`.
+      let dir = freshDir("stale-reserve")
+      defer: removeDir(dir)
+      var host = startHost(dir, "edge", shard0Cap = lateCap)
+      check host.available
+      gInherited = attachProducer(host.path0)
+      check gInherited.available
+      check gInherited.emit(bytesOf("first/dep")) == emInserted
+      var kid: Child
+      check staleChild(dir, "beforeReserve", late, kid)
+      check host.attachedProducers == 0
+      let first = host.collectFinal(drainBound)
+      check not first.complete             # the in-flight count shows the child
+      check host.reset("next") == rsReset
+      var pr = attachProducer(host.path0)
+      check pr.emit(bytesOf("x/dep")) == emInserted
+      pr.detach()
+      writeFile(dir / "child-release", "")
+      check waitChild(kid) == 10 + ord(emConsumerGone)
+      let final = host.collectFinal(initDuration(seconds = 10))
+      check final.complete
+      check namesOf(final) == toHashSet(["x/dep"])
+      host.finish()
+
+    test staleCases[1]:
+      # The emit has reserved its record's bytes under G and not written
+      # them. The next action's records are the same size, so a G+1 arena
+      # rebased to its start would put its second record exactly on the
+      # emit's bytes, and the emit's late write would replace it. The rebase
+      # is held while the emit may still write: G+1's records go above it.
+      let dir = freshDir("stale-write")
+      defer: removeDir(dir)
+      var host = startHost(dir, "edge", shard0Cap = lateCap)
+      check host.available
+      gInherited = attachProducer(host.path0)
+      check gInherited.available
+      check gInherited.emit(bytesOf("gen1/aa")) == emInserted
+      var kid: Child
+      check staleChild(dir, "afterReserve", "late/aa", kid)
+      let first = host.collectFinal(drainBound)
+      check not first.complete
+      check host.reset("next") == rsReset
+      var pr = attachProducer(host.path0)
+      check pr.emit(bytesOf("gen2/aa")) == emInserted
+      check pr.emit(bytesOf("gen2/bb")) == emInserted
+      pr.detach()
+      writeFile(dir / "child-release", "")
+      # The emit may publish its claim under G (it reads as empty under G+1)
+      # or meet a G+1 slot and stop; either way it is not in G+1's union.
+      check waitChild(kid) in [0, 10 + ord(emConsumerGone)]
+      let final = host.collectFinal(initDuration(seconds = 10))
+      check final.complete
+      check namesOf(final) == toHashSet(["gen2/aa", "gen2/bb"])
+      host.finish()
+
+    test staleCases[2]:
+      # The emit read generation G and found the consumer alive, then paused
+      # before it was counted. G's union, taken in the pause, is complete:
+      # nothing was in flight. After the recycle the token is re-armed with
+      # G+1, so the emit's check after its raise finds a token that is not
+      # its generation's and refuses it. Before, the token was 1 under every
+      # generation, the emit was admitted and published under G after G's
+      # union had been taken, and it returned emInserted for an element in no
+      # union.
+      let dir = freshDir("stale-admit")
+      defer: removeDir(dir)
+      var host = startHost(dir, "edge", shard0Cap = lateCap)
+      check host.available
+      gInherited = attachProducer(host.path0)
+      check gInherited.available
+      check gInherited.emit(bytesOf("first/dep")) == emInserted
+      var kid: Child
+      check staleChild(dir, "beforeRaise", late, kid)
+      let first = host.collectFinal(drainBound)
+      check first.complete
+      check namesOf(first) == toHashSet(["first/dep"])
+      check host.reset("next") == rsReset
+      writeFile(dir / "child-release", "")
+      check waitChild(kid) == 10 + ord(emConsumerGone)
+      let final = host.collectFinal(initDuration(seconds = 10))
+      check final.complete
+      check final.elements.len == 0
       host.finish()
 
 reportNotApplicable()

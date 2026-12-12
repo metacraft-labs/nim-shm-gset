@@ -165,7 +165,7 @@ const
   MagicRevisionMask* = 0xFFFF_FFFF_FFFF_FF00'u64
     ## Masks the layout-revision byte off a magic word, leaving the frozen
     ## `ShmGSetMagicBase` identity. FROZEN alongside it.
-  ShmGSetLayoutRevision* = 3'u64
+  ShmGSetLayoutRevision* = 4'u64
     ## THIS build's header layout revision (the magic's low byte).
     ##
     ## Revision 3 (reset/recycling): every slot entry is GENERATION
@@ -174,7 +174,23 @@ const
     ## alternating `runId` slots, the producer registry and the attach counters.
     ## A chain is recycled by bumping one word, so nothing in the shard files may
     ## be read without matching it against the current generation.
+    ##
+    ## Revision 4 (the final union): the consumer-liveness token holds the
+    ## generation it admits inserts for instead of 1 (0 still means closed),
+    ## and the header gained the count of inserts in flight, the count of
+    ## inserts still in flight from a recycled generation, and the count of
+    ## admission-checked inserts refused under the generation (see
+    ## `collectFinal`). Same sizes and offsets otherwise. A revision-3 producer
+    ## would take a token of 2 for "alive" under any generation and would not
+    ## count its writes, so the host could neither wait for nor refuse it.
+    ## That is why the revision moved: a producer and a host built from
+    ## different revisions refuse each other (`afLayoutSkew`) instead of
+    ## misreading the header, and both are rebuilt together.
   ShmGSetMagic* = ShmGSetMagicBase or ShmGSetLayoutRevision
+  ShmGSetMagicV3* = ShmGSetMagicBase or 3'u64
+    ## Revision-3 layout: this header without the in-flight, stale and refused
+    ## counts, and a liveness token of 1 for "alive". Exported so the skew
+    ## tests can write a genuine revision-3 shard.
   ShmGSetMagicV1* = ShmGSetMagicBase or 1'u64
     ## Revision-1 layout: no in-header `runId`, 128-byte header, and the runId
     ## carried in the FILE NAME.
@@ -281,7 +297,9 @@ const
                                            #      GENERATION-STAMPED)
   ShOffConsumerPid* = 96                   # u64
   ShOffConsumerBoot* = 104                 # u64
-  ShOffConsumerAlive* = 112                # u64 (atomic; re-armed by `reset`
+  ShOffConsumerAlive* = 112                # u64 (atomic; the generation whose
+                                           #      inserts are admitted, 0 =
+                                           #      closed; re-armed by `reset`
                                            #      BEFORE the generation store)
   ShOffGeneration* = 120                   # u64 (atomic; THE RESET COMMIT POINT)
   ShOffProducerOverflow* = 128             # u64 (atomic; producers currently
@@ -309,7 +327,16 @@ const
                                            # (zero) before, so an older chain
                                            # reads "none in flight"; zero again
                                            # whenever nothing is in flight.
-  # 168 .. 192 reserved
+  ShOffStaleInFlight* = 168                # u64 (SEQ_CST, NOT stamped): inserts
+                                           # still in flight from a generation
+                                           # that has since been recycled. While
+                                           # nonzero no arena is rebased (see
+                                           # `reserveArena`).
+  ShOffAdmissionRefused* = 176             # u64 (atomic, GENERATION-STAMPED):
+                                           # admission-checked inserts refused
+                                           # under the generation; nonzero keeps
+                                           # its final union incomplete.
+  # 184 .. 192 reserved
   ShOffRunIdSlots* = 192                   # two runId slots, `generation and 1`
   RunIdSlotBytes* = 128                    # [len u32][pad u32][120 bytes]
   RunIdSlotHdr* = 8                        # bytes before the runId content
@@ -679,6 +706,8 @@ when shmGSetSupported:
       false, ATOMIC_ACQ_REL, ATOMIC_ACQUIRE)
   proc fetchAddU64(base: ShmBase; off: int; d: uint64): uint64 {.inline.} =
     atomicAddFetch(atField(base, off, uint64), d, ATOMIC_SEQ_CST) - d
+  proc fetchSubU64(base: ShmBase; off: int; d: uint64) {.inline.} =
+    discard atomicSubFetch(atField(base, off, uint64), d, ATOMIC_SEQ_CST)
   # SEQ_CST trio, used for the two store-buffer (Dekker) handshakes. The first
   # is the reset-seal / producer-registration one: reset stores the seal then
   # reads the registry, a producer claims a registry entry then reads the seal.
@@ -690,6 +719,10 @@ when shmGSetSupported:
   # and once per reset. The second is on the insert path, but only for an
   # insert that claims a slot or sets a loss marker: it raises and lowers the
   # in-flight count (two CAS on shard0's header). A duplicate touches neither.
+  # The stale in-flight word rides on the same total order: a raise that moves
+  # an older generation's count adds it to the stale word and then moves the
+  # in-flight word on, and `staleWritersPossible` reads the in-flight word and
+  # then the stale word, so it cannot read the count in neither.
   proc loadU64Seq(base: ShmBase; off: int): uint64 {.inline.} =
     atomicLoadN(atField(base, off, uint64), ATOMIC_SEQ_CST)
   proc storeU64Seq(base: ShmBase; off: int; v: uint64) {.inline.} =
@@ -1093,10 +1126,28 @@ when shmGSetSupported:
     identityEq(K, base.toOpenArray(off + ArenaRecBytes, off + ArenaRecBytes + n - 1),
       blob)
 
-  proc reserveArena(base: ShmBase; gen: uint64; recSize,
-      arenaCap: int): int =
+  const ReserveStale = -2
+    ## `reserveArena`: the bump pointer carries a NEWER generation than the
+    ## insert read. The chain was recycled under the insert.
+
+  proc staleWritersPossible(h0: ShmBase; gen: uint64): bool =
+    ## Whether an insert counted under a generation older than `gen` may still
+    ## reserve or write. Reads shard0's in-flight word and then its stale count,
+    ## in that order: `raiseInFlight` adds a count to the stale word BEFORE it
+    ## moves the in-flight word on, so the count is in one of the two whenever
+    ## this looks.
+    let w = loadU64Seq(h0, ShOffInsertsInFlight)
+    let stamp = w shr SlotGenShift
+    if stamp != 0'u64 and stamp < gen and (w and SlotOffMask) != 0'u64:
+      return true
+    loadU64Seq(h0, ShOffStaleInFlight) != 0'u64
+
+  proc reserveArena(base: ShmBase; gen: uint64; recSize, arenaCap: int;
+      h0: ShmBase): int =
     ## Lock-free, GENERATION-REBASING bump allocation. Returns the arena-relative
-    ## offset, or -1 when this shard's arena is exhausted for this generation.
+    ## offset, -1 when this shard's arena is exhausted for this generation, or
+    ## `ReserveStale` when the chain was recycled after the insert read `gen`
+    ## (the insert then writes nothing). `h0` is shard0's base.
     ##
     ## The bump pointer is `(generation shl 32) or usedBytes`, so the FIRST
     ## reserve of a new generation implicitly rebases it to the guard word: the
@@ -1105,13 +1156,39 @@ when shmGSetSupported:
     ## walk the chain to reclaim them. That is what makes `reset` O(1) rather
     ## than O(shards).
     ##
+    ## `reset` does not wait for inserts in flight, so an insert that read the
+    ## previous generation can still be running when the next generation's
+    ## first reserve comes. Two rules keep its bytes out of the next
+    ## generation's records:
+    ##
+    ## * it never reserves under a newer stamp: it returns `ReserveStale`.
+    ##   Rebasing the pointer back to its own generation, as a plain rebase
+    ##   would, hands it the bytes the newer generation has just reserved, and
+    ##   its record would overwrite one of theirs;
+    ## * a reserve that would rebase does not while such an insert may still be
+    ##   running (`staleWritersPossible`). It continues from where the older
+    ##   generation stopped, above every byte an older insert holds. The space
+    ##   below is reclaimed by the first rebase after those inserts finish. An
+    ##   insert whose process died in that window never finishes, so its chain
+    ##   stops reclaiming arena space and grows instead (a pool retires a grown
+    ##   chain when it is released).
+    ##
+    ## Both rules are applied again to the value each failed CAS returns, so an
+    ## older insert's reserve and a newer one's are ordered by the bump pointer
+    ## itself: whichever lands second sees the first.
+    ##
     ## It is a CAS loop rather than the fetch-add it replaces because the rebase
     ## and the bump must be one atomic step; a fetch-add cannot conditionally
     ## reset its own base. Still lock-free: every failed CAS means some other
     ## producer's reserve succeeded.
     var cur = loadU64Acquire(base, ShOffArenaUsed)
     while true:
-      let used = int(genStampedValue(cur, gen))
+      let stamp = cur shr SlotGenShift
+      if stamp > gen: return ReserveStale
+      let used =
+        if stamp == gen or (cur != 0'u64 and staleWritersPossible(h0, gen)):
+          int(cur and SlotOffMask)
+        else: 0
       let base0 = if used == 0: ArenaGuardBytes else: used
       if base0 + recSize > arenaCap: return -1
       let desired = packGenStamped(gen, uint64(base0 + recSize))
@@ -1121,13 +1198,18 @@ when shmGSetSupported:
 
   proc bumpGenStamped(base: ShmBase; off: int; gen, delta: uint64) =
     ## Add `delta` to a generation-stamped counter, rebasing from 0 if the
-    ## counter was last written under another generation.
+    ## counter was last written under an OLDER generation. A counter that
+    ## already carries a NEWER one is left alone: the bump belongs to a
+    ## generation that has been recycled (its caller read the generation
+    ## before a `reset`), and rebasing would erase the newer generation's
+    ## count.
     ##
     ## The value SATURATES at the field's maximum instead of wrapping. These
     ## counters are read as "zero or not", and a reader that keeps failing to
     ## map a shard bumps one on every walk: a wrap would read as zero again.
     var cur = loadU64Acquire(base, off)
     while true:
+      if (cur shr SlotGenShift) > gen: return
       let v = genStampedValue(cur, gen)
       let nv = if delta >= SlotOffMask - v: SlotOffMask else: v + delta
       if (cur shr SlotGenShift) == gen and nv == v: return   # already saturated
@@ -1148,70 +1230,112 @@ when shmGSetSupported:
   # `growthFailures` read after the drain includes it. Growth (mapping and
   # linking a new, empty shard) is not counted: it publishes no element.
   #
-  # The word is GENERATION-STAMPED like the other counters, so a producer that
-  # dies between the two costs only the generation it died in: `reset` need
-  # not touch the word, the next generation reads it as zero, and a lower that
-  # finds another generation's stamp does nothing instead of taking the new
-  # generation's count below its raises. The lower that takes the count to
-  # zero clears the whole word, stamp included: zero reads "none in flight"
-  # under every generation (none is 0), and a quiescent chain's header stays
-  # byte-for-byte what it was before the word existed, which the frozen on-disk
+  # The word is GENERATION-STAMPED like the other counters, so `reset` need
+  # not touch it and does not wait for it: the next generation reads it as
+  # zero. An insert that read the previous generation may still be running
+  # then, and it may still reserve and write (`reserveArena` keeps those
+  # bytes out of the next generation's records). Its count is not lost: the
+  # first raise under a newer generation MOVES the older count to the stale
+  # word (`ShOffStaleInFlight`, not stamped), and a lower that finds its
+  # generation's stamp gone lowers the stale word instead. The two words
+  # together always count every insert between its raise and its lower.
+  # A producer that dies between the two costs the generation it died in
+  # (that generation's drain never sees its count fall) and leaves the stale
+  # word raised for good: later drains do not wait for it, but arenas are no
+  # longer rebased (`reserveArena`).
+  #
+  # The lower that takes the count to zero clears the whole word, stamp
+  # included: zero reads "none in flight" under every generation (none is 0),
+  # and a quiescent chain's header stays byte-for-byte what it was before the
+  # word existed, apart from the layout revision, which the frozen on-disk
   # digests pin.
   #
   # Both are SEQ_CST CAS loops, the read-modify-write half of the admission
   # handshake (see `loadU64Seq`). Lock-free, allocation-free and on mapped
   # memory only, so `insertNoGrow` may call them from a signal handler.
 
-  proc raiseInFlight(base: ShmBase; gen: uint64) {.inline.} =
+  proc raiseInFlight(base: ShmBase; gen: uint64): bool {.inline.} =
+    ## Count one insert in flight under `gen`. False, with nothing counted,
+    ## when the word already carries a NEWER generation: the chain was
+    ## recycled after this insert read `gen`, and the insert must write
+    ## nothing (rebasing the word would also erase the newer count).
     var cur = loadU64Relaxed(base, ShOffInsertsInFlight)
     while true:
       let stamp = cur shr SlotGenShift
-      # A NEWER generation owns the word: this insert read a generation that
-      # has since been recycled. Rebasing would erase the new generation's
-      # count, so it is not counted there. That does NOT make the insert
-      # harmless to the new generation. `reserveArena` rebases the bump
-      # pointer to the generation it was given, and a slot stamped with the
-      # new generation reads as empty to the old one, so a stale insert can
-      # still reserve and publish into the recycled chain's memory. Nothing
-      # here prevents that: `reset` checks the producer registry, not this
-      # word, and an insert through a handle that is no longer registered
-      # (an inherited copy after its owner detached) is invisible to both.
-      if stamp > gen: return
-      let v = if stamp == gen: cur and SlotOffMask else: 0'u64
+      if stamp > gen: return false
+      var v = cur and SlotOffMask
+      var moved = 0'u64
+      if stamp != gen:
+        # Inserts still counted under an OLDER generation: they read it before
+        # a recycle and may still reserve or write. Their count goes to the
+        # stale word first, so it is in one of the two at every instant
+        # (`staleWritersPossible` reads this word, then that one), and comes
+        # back off it if the move loses the CAS.
+        moved = v
+        v = 0'u64
+        if moved != 0'u64: discard fetchAddU64(base, ShOffStaleInFlight, moved)
       if casU64Seq(base, ShOffInsertsInFlight, cur, packGenStamped(gen, v + 1)):
-        return
+        return true
+      if moved != 0'u64: fetchSubU64(base, ShOffStaleInFlight, moved)
 
   proc lowerInFlight(base: ShmBase; gen: uint64) {.inline.} =
     var cur = loadU64Relaxed(base, ShOffInsertsInFlight)
     while true:
-      if (cur shr SlotGenShift) != gen: return   # its generation was recycled
+      if (cur shr SlotGenShift) != gen:
+        # This insert's count is in the stale word. The two words together
+        # count every insert between its raise and its lower, and this word
+        # never counts more inserts of its stamp's generation than are in
+        # flight (each raise under the stamp adds one, each lower under it
+        # takes one, a move empties it). So whatever is counted here belongs
+        # to the stamp's generation, and an insert of another generation is
+        # counted in the stale word, which is therefore at least 1.
+        fetchSubU64(base, ShOffStaleInFlight, 1)
+        return
       let v = cur and SlotOffMask
-      if v == 0'u64: return
-      let nv = if v == 1'u64: 0'u64 else: packGenStamped(gen, v - 1)
+      let nv = if v <= 1'u64: 0'u64 else: packGenStamped(gen, v - 1)
       if casU64Seq(base, ShOffInsertsInFlight, cur, nv): return
 
   proc insertsInFlight(base: ShmBase; gen: uint64): uint64 {.inline.} =
     genStampedValue(loadU64Seq(base, ShOffInsertsInFlight), gen)
 
   proc admitted(base: ShmBase; gen: uint64; checked: bool): bool {.inline.} =
-    ## Raise the in-flight count and, for an admission-checked insert, read the
-    ## consumer-liveness token after it, both sequentially consistent: the
-    ## producer half of the admission handshake. Returns false, with the count
-    ## already lowered again, when a checked insert finds the consumer gone. On
-    ## true the caller writes and then lowers.
-    raiseInFlight(base, gen)
+    ## The producer half of the admission handshake, for one write: raise the
+    ## in-flight count under `gen` and, for an admission-checked insert, read
+    ## the consumer-liveness token after it, both sequentially consistent.
+    ## Returns false, with nothing left counted, when the insert may not write:
+    ##
+    ## * the chain was recycled after the insert read `gen` (the in-flight
+    ##   word carries a newer generation). Checked or not;
+    ## * a checked insert finds the token is not `gen`: 0 once the consumer
+    ##   closed admission, a newer generation once the chain was recycled. The
+    ##   refusal is counted under `gen` before the count is lowered, so a drain
+    ##   that saw the raise sees the refusal too, and `collectFinal` reports the
+    ##   union incomplete: the refused element is missing from it.
+    ##
+    ## On true the caller writes and then lowers.
+    scheduleHook(spBeforeInFlightRaise)
+    if not raiseInFlight(base, gen): return false
     scheduleHook(spAfterInFlightRaise)
-    if checked and loadU64Seq(base, ShOffConsumerAlive) == 0'u64:
+    if checked and loadU64Seq(base, ShOffConsumerAlive) != gen:
+      bumpGenStamped(base, ShOffAdmissionRefused, gen, 1)
       lowerInFlight(base, gen)
       return false
     true
+
+  proc noteRefused(base: ShmBase; gen: uint64) =
+    ## Count an admission-checked insert that the pre-check refused (before its
+    ## probe), inside an in-flight window like `admitted`'s, so a running drain
+    ## waits for the count. Nothing when the chain was already recycled.
+    if raiseInFlight(base, gen):
+      bumpGenStamped(base, ShOffAdmissionRefused, gen, 1)
+      lowerInFlight(base, gen)
 
   proc lossMarker(base: ShmBase; gen: uint64; checked: bool): bool =
     ## Bump the growth-failure counter for an element that will not reach the
     ## set, inside the in-flight window, so a drain that is running waits for
     ## the bump and `growthFailures` read after it includes the loss. Returns
-    ## false, with nothing bumped, when an admission-checked insert finds the
-    ## consumer gone: the insert is then refused, not lost.
+    ## false, with nothing bumped, when the insert may not write (`admitted`):
+    ## it is then refused, and counted as refused, not lost.
     if not admitted(base, gen, checked): return false
     bumpGenStamped(base, ShOffGrowthFailed, gen, 1)
     lowerInFlight(base, gen)
@@ -1253,7 +1377,9 @@ when shmGSetSupported:
     if gen == GenerationNone: return
     bumpGenStamped(s.shards[0].base, ShOffGrowthFailed, gen, 1)
 
-  type InsertShardResult = enum siInserted, siExists, siNeedGrow, siConsumerGone
+  type InsertShardResult = enum
+    siInserted, siExists, siNeedGrow,
+    siConsumerGone   ## refused (`admitted`), or recycled under the insert
 
   proc insertIntoShard(K: typedesc; sm: var ShardMap; blob: openArray[byte];
       keyHash, ifp, gen: uint64; h0: ShmBase;
@@ -1261,6 +1387,8 @@ when shmGSetSupported:
     ## Probe the shard and claim a slot. `h0` is shard0's base, which holds the
     ## in-flight word and the liveness token; `checked` makes the claim
     ## admission-checked (`siConsumerGone` when the consumer has closed it).
+    ## Any claim, checked or not, ends in `siConsumerGone` with nothing written
+    ## when the chain was recycled after the insert read `gen`.
     let base = sm.base
     let cap = sm.cap
     let mask = uint64(cap - 1)
@@ -1271,6 +1399,8 @@ when shmGSetSupported:
     while probes < cap:
       let slotOff = sm.slotsOff + idx * SlotSize
       var entry = loadU64Acquire(base, slotOff)
+      if (entry shr SlotGenShift) > gen:
+        return siConsumerGone        # a newer generation: recycled under us
       if not slotIsLive(entry, gen):
         # Empty for THIS generation — never written, or written by a previous
         # one and therefore unreachable. Reserve arena, write the record fully,
@@ -1285,10 +1415,13 @@ when shmGSetSupported:
         # reaches after a lost CAS.
         if not admitted(h0, gen, checked): return siConsumerGone
         let recSize = alignUp(ArenaRecHdr + blob.len, 8)
-        let aoff = reserveArena(base, gen, recSize, sm.arenaCap)
+        let aoff = reserveArena(base, gen, recSize, sm.arenaCap, h0)
         if aoff < 0:
           lowerInFlight(h0, gen)
-          return siNeedGrow          # arena exhausted -> shard, never drop
+          # Recycled under this insert: write nothing. Otherwise the arena is
+          # exhausted -> shard, never drop.
+          return (if aoff == ReserveStale: siConsumerGone else: siNeedGrow)
+        scheduleHook(spAfterArenaReserve)
         let absOff = sm.arenaOff + aoff
         storeU64Relaxed(base, absOff + ArenaRecFp, ifp)
         storeU32Relaxed(base, absOff + ArenaRecLen, uint32(blob.len))
@@ -1297,21 +1430,28 @@ when shmGSetSupported:
         scheduleHook(spBeforeArenaPublish)
         var expected = entry
         scheduleHook(spBeforeSlotCas)
-        if casU64(base, slotOff, expected, packSlotEntry(gen, absOff)):
-          scheduleHook(spAfterSlotCas)
+        var won = casU64(base, slotOff, expected, packSlotEntry(gen, absOff))
+        while not won and (expected shr SlotGenShift) < gen:
+          # The slot changed under us and is still empty for this generation:
+          # an insert that read an OLDER generation before a recycle claimed
+          # it (`reserveArena` keeps its bytes apart). Its claim is invisible
+          # here, so take the slot from it rather than probe on: an element
+          # placed past a slot that reads as empty is past the end of its
+          # probe run, and lookups (`contains`, `withPrimaryKey`) stop there.
+          won = casU64(base, slotOff, expected, packSlotEntry(gen, absOff))
+        scheduleHook(spAfterSlotCas)
+        if won:
           bumpGenStamped(base, ShOffOccupied, gen, 1)
           lowerInFlight(h0, gen)
           return siInserted
-        scheduleHook(spAfterSlotCas)
         lowerInFlight(h0, gen)       # lost: nothing of ours was published
-        # Lost the slot to a racer; `expected` now holds the winner's entry. If
-        # it is our element, we are a duplicate (our arena bytes are wasted —
-        # bounded, reclaimed by the next generation). A winner stamped with an
-        # OLDER generation cannot happen (only this generation's producers write),
-        # but the liveness test is applied anyway so a bypassed quiescence check
-        # degrades to "probe on", never to "read a foreign generation's bytes".
+        if (expected shr SlotGenShift) > gen:
+          return siConsumerGone      # a newer generation: recycled under us
+        # Lost the slot to a racer of this generation; `expected` holds the
+        # winner's entry. If it is our element, we are a duplicate (our arena
+        # bytes are wasted — bounded, reclaimed by the next generation).
         entry = expected
-        if slotIsLive(entry, gen) and entryMatches(K, base, entry, ifp, blob):
+        if entryMatches(K, base, entry, ifp, blob):
           return siExists
         idx = (idx + 1) and int(mask); inc probes; continue
       else:
@@ -1563,7 +1703,8 @@ when shmGSetSupported:
     # Before liveness is published, so no producer can attach and grow the
     # chain without seeing it.
     storeU64Relaxed(result.shards[0].base, ShOffChainBudget, chainBudgetBytes)
-    storeU64Release(result.shards[0].base, ShOffConsumerAlive, 1)
+    # The token holds the generation it admits: 1, the first.
+    storeU64Release(result.shards[0].base, ShOffConsumerAlive, 1'u64)
     result.failure = afNone
     result.available = true
 
@@ -1887,8 +2028,14 @@ when shmGSetSupported:
     ## flight, so `collectFinal` waits for one that is running; a duplicate,
     ## which writes nothing, is not counted. It does NOT read the
     ## consumer-liveness token: an insert that starts after `collectFinal`
-    ## closed admission is not refused here. `insertIfConsumerAlive` is the
-    ## admission-checked form (`transport.emit`).
+    ## closed admission is not refused here, and returns `isInserted` for an
+    ## element that the final union already taken does not hold.
+    ## `insertIfConsumerAlive` is the admission-checked form (`transport.emit`).
+    ##
+    ## The generation is read once, at the start. If the chain is recycled
+    ## (`reset`) before the call writes, the call writes nothing and returns
+    ## `isUnavailable`: its element belongs to the action that has finished,
+    ## not to the next one.
     if not s.available: return isUnavailable
     # ONE generation read per insert, used for the stamp, the emptiness test,
     # the in-flight count and every counter this call touches — see
@@ -1922,7 +2069,13 @@ when shmGSetSupported:
     ## The token is also read once, with acquire, before the probe, so a late
     ## call is refused even when its element is already present (a duplicate
     ## writes nothing and would otherwise return `isExists`). That read is not
-    ## part of the handshake.
+    ## part of the handshake, but its refusal is counted like the others: a
+    ## refused insert makes the generation's final union incomplete.
+    ##
+    ## The token holds the generation it admits, and each check compares it
+    ## with the generation this call read first. A call that read a generation
+    ## the chain has since recycled is refused, and writes nothing, however far
+    ## it got (see `insert`).
     ##
     ## A chain with no live generation reads as a gone consumer, as
     ## `consumerAlive` reports it. `isUnavailable` with `consumerGone` false is
@@ -1932,7 +2085,11 @@ when shmGSetSupported:
       return isUnavailable
     let b = s.shards[0].base
     let gen = headerGeneration(b)          # FIRST, as in `consumerAlive`
-    if gen == GenerationNone or loadU64Acquire(b, ShOffConsumerAlive) == 0'u64:
+    if gen == GenerationNone:
+      consumerGone = true
+      return isUnavailable
+    if loadU64Acquire(b, ShOffConsumerAlive) != gen:
+      noteRefused(b, gen)
       consumerGone = true
       return isUnavailable
     insertAt(s, blob, gen, checked = true, consumerGone)
@@ -2014,8 +2171,11 @@ when shmGSetSupported:
     var sm = s.noGrowShard0
     if sm.base.isNil: return isUnavailable
     let gen = headerGeneration(sm.base)
-    if gen == GenerationNone or
-        loadU64Acquire(sm.base, ShOffConsumerAlive) == 0'u64:
+    if gen == GenerationNone:
+      consumerGone = true
+      return isUnavailable
+    if loadU64Acquire(sm.base, ShOffConsumerAlive) != gen:
+      noteRefused(sm.base, gen)
       consumerGone = true
       return isUnavailable
     insertNoGrowAt(K, sm, blob, gen, checked = true, consumerGone)
@@ -2309,10 +2469,15 @@ when shmGSetSupported:
     ## Without the ordering, a producer attaching to a freshly recycled chain
     ## could observe the pre-reset `gone` and fast-fail with `emConsumerGone` —
     ## monitored by nobody, and silently.
+    ##
+    ## The token holds the GENERATION it admits inserts for (0 once closed),
+    ## so "alive" means "alive for the generation just read". A token re-armed
+    ## for a newer generation reads as gone to a caller that read an older one.
     if not s.available or s.shards.len == 0 or s.shards[0].base.isNil: return false
     let b = s.shards[0].base
-    if headerGeneration(b) == GenerationNone: return false
-    loadU64Acquire(b, ShOffConsumerAlive) != 0'u64
+    let gen = headerGeneration(b)
+    if gen == GenerationNone: return false
+    loadU64Acquire(b, ShOffConsumerAlive) == gen
 
   # --- generation / recycling ------------------------------------------------
 
@@ -2373,15 +2538,24 @@ when shmGSetSupported:
     ##    (`insertIfConsumerAlive`), so one that got past step 1 is seen here
     ##    and waited for.
     ## 3. UNION. Walk every shard once (`items`) and return the elements, with
-    ##    `complete = true` when step 2 finished, and `complete = false` when
-    ##    the bound ran out first: a producer that is still alive, one the
-    ##    registry does not track, or an insert whose process died before it
-    ##    lowered the count. It is also `false` when the chain was recycled or
-    ##    retired while the call ran. The union is returned either way, and an
-    ##    incomplete one must be reported as incomplete, never as final.
+    ##    `complete = true` when step 2 finished and no admission-checked
+    ##    insert was refused under this generation. It is `false` when the
+    ##    bound ran out first (a producer that is still alive, one the registry
+    ##    does not track, or an insert whose process died before it lowered the
+    ##    count), when an insert was refused (its element is missing from the
+    ##    union), and when the chain was recycled or retired while the call
+    ##    ran. The union is returned either way, and an incomplete one must be
+    ##    reported as incomplete, never as final.
     ##
-    ## So an insert that returned `emInserted` is in a complete result, and an
-    ## incomplete result says so. `complete` says nothing about saturation:
+    ## So an insert that returned `emInserted` is in a complete result, an
+    ## insert refused with `emConsumerGone` before the result was taken makes
+    ## it incomplete, and an incomplete result says so. A refusal is counted
+    ## inside the insert's in-flight window, so one that a running drain saw
+    ## is counted before the drain ends. A refusal that happens after this
+    ## call has returned cannot change the union it returned; its producer
+    ## still gets `emConsumerGone`. Refusals are counted before the probe, so a
+    ## refused duplicate (an element already in the union) also makes the
+    ## result incomplete. `complete` says nothing about saturation:
     ## read `growthFailures` after the call as well, as for any union. A loss
     ## marker is counted in flight like a slot claim, so one that a drained
     ## insert set is already visible there.
@@ -2393,7 +2567,8 @@ when shmGSetSupported:
     ## parent has not reaped yet (its pid still answers), and a producer view
     ## held open in this very process (a test, or a host that attached one for
     ## its own use) all keep the result incomplete until `bound` runs out.
-    ## A `bound` too short for the producers' exit does the same.
+    ## A `bound` too short for the producers' exit does the same, and so does
+    ## a refused duplicate.
     ##
     ## Admission stays closed afterwards (`finish` or the pool's `release`
     ## follows; only `reset` re-arms it). Consumer-only: on a producer view, or
@@ -2403,10 +2578,11 @@ when shmGSetSupported:
     ## NOT FENCED: the plain `insert` and `insertNoGrow`. They are counted in
     ## flight, so step 2 waits for one that is running, and a producer that is
     ## attached keeps the result incomplete; but they never read the liveness
-    ## token, so a producer that attaches after the drain and inserts through
-    ## them is not refused. Producers that must be refused once the consumer
-    ## has finished insert through `insertIfConsumerAlive`, as `transport.emit`
-    ## does.
+    ## token, so they are not refused after the close: a producer that
+    ## attaches after the drain and inserts through them gets `isInserted`
+    ## for an element that is not in the union this call returned. Producers
+    ## that must be refused once the consumer has finished insert through
+    ## `insertIfConsumerAlive`, as `transport.emit` does.
     if not s.available or not s.isConsumer or s.shards.len == 0 or
         s.shards[0].base.isNil:
       return FinalUnion(complete: false)
@@ -2453,9 +2629,12 @@ when shmGSetSupported:
     # 3. Union. Read again after the walk: a chain recycled while this ran
     # (only its owner, this caller, may reset it, so that is a misuse) is not
     # the chain that was drained, and a RETIRED chain's files may have been
-    # unlinked under the walk, which then skips them as flattened.
+    # unlinked under the walk, which then skips them as flattened. The refusal
+    # count is read last, so a refusal counted before the walk ended is seen.
     for e in s.items: result.elements.add e
-    result.complete = drained and headerGeneration(b) == gen and
+    let refused = genStampedValue(loadU64Seq(b, ShOffAdmissionRefused), gen)
+    result.complete = drained and refused == 0'u64 and
+      headerGeneration(b) == gen and
       (loadU32Acquire(b, ShOffFlags) and ShFlagChainRetired) == 0'u32
 
   proc shardLayoutRevision*(path: string): int =
@@ -2493,16 +2672,30 @@ when shmGSetSupported:
       if s.available and s.shards.len > 0 and not s.shards[0].base.isNil:
         storeU64Release(s.shards[0].base, ShOffGeneration, g)
 
+    proc admissionCountsForTest*[K](s: ShmGSetT[K]):
+        tuple[inFlight, stale, refused: uint64] =
+      ## TEST-ONLY seam (`-d:shmGSetScheduleHooks`): the current generation's
+      ## count of inserts in flight, the count still in flight from recycled
+      ## generations, and the current generation's count of refused
+      ## admission-checked inserts, as `collectFinal` reads them.
+      if s.available and s.shards.len > 0 and not s.shards[0].base.isNil:
+        let b = s.shards[0].base
+        let gen = headerGeneration(b)
+        result = (insertsInFlight(b, gen), loadU64Seq(b, ShOffStaleInFlight),
+          genStampedValue(loadU64Seq(b, ShOffAdmissionRefused), gen))
+
   proc reset*[K](s: var ShmGSetT[K]; runId: string): ResetStatus =
     ## Recycle this chain into a FRESH, EMPTY set that keeps every shard it has
     ## already grown, and re-stamp it with `runId`. Consumer-only. O(1) at any
     ## chain size. See `ResetStatus` for the refusals.
     ##
-    ## WHY IT REFUSES. Reset is sound only if no producer can be mid-insert. A
-    ## producer sitting between its arena reserve and its slot publish when the
-    ## generation flips would land bytes in the recycled set and they would be
+    ## WHY IT REFUSES. Reset is sound only if no producer of the finished action
+    ## can still insert. A producer that is still attached when the generation
+    ## flips reads the NEW generation at its next insert, and its element is
     ## attributed to the NEXT action — a wrong dependency set, the cardinal sin.
-    ## "The monitored tree exited" is the natural quiescence point but it is
+    ## (An insert already running when the generation flips read the old one;
+    ## that case is kept out of the new set without waiting, see NOT WAITED FOR
+    ## below.) "The monitored tree exited" is the natural quiescence point but it is
     ## exactly what the orphaned-descendant incident (README "Design
     ## background") showed cannot be assumed, so this checks the chain's own
     ## producer registry and returns `rsBusyProducers` rather than trusting the
@@ -2524,12 +2717,14 @@ when shmGSetSupported:
     ##   0. the seal, then the quiescence scan (above);
     ##   1. the new identity, into the runId slot the NEXT generation selects
     ##      (never the one the current generation is reading);
-    ##   2. the consumer-liveness token, RE-ARMED — `markConsumerGone` is not
-    ##      terminal any more. A producer that attaches to the new generation
-    ##      must never observe a dead consumer and fast-fail with
-    ##      `emConsumerGone`; `consumerAlive` reads the generation first with an
-    ##      acquire, so observing the new generation implies observing the
-    ##      re-armed token;
+    ##   2. the consumer-liveness token, RE-ARMED with the new generation —
+    ##      `markConsumerGone` is not terminal any more. A producer that
+    ##      attaches to the new generation must never observe a dead consumer
+    ##      and fast-fail with `emConsumerGone`; `consumerAlive` reads the
+    ##      generation first with an acquire, so observing the new generation
+    ##      implies observing the re-armed token. An admission-checked insert
+    ##      that read the OLD generation finds a token that is not its own and
+    ##      is refused;
     ##   3. the generation itself, one release store. A crash BEFORE it leaves
     ##      the chain fully-old — old generation, old identity, old contents,
     ##      every shard file still linked. A crash after it leaves it fully-new.
@@ -2541,6 +2736,18 @@ when shmGSetSupported:
     ## bytes; they are unreachable under the new generation, and the arena bump
     ## pointers rebase themselves on first use (`reserveArena`). That is what
     ## makes the cost independent of what the chain grew to.
+    ##
+    ## NOT WAITED FOR: an insert already in flight. The registry shows every
+    ## producer that attached, but not an insert through a handle that is no
+    ## longer registered (a fork child's inherited copy after its owner
+    ## detached), and this does not wait for the in-flight count either: a
+    ## producer that died in flight would hold every later reset. Such an
+    ## insert read the old generation, so it is kept out of the new one
+    ## instead: it writes nothing once it meets the new generation (the
+    ## in-flight word, the arena's bump pointer or a slot it would claim), a
+    ## checked one is refused by the re-armed token, and arenas are not
+    ## rebased under it (`reserveArena`). What it published under the old
+    ## generation reads as empty in the new one.
     if not s.available or s.shards.len == 0 or s.shards[0].base.isNil:
       return rsUnavailable
     if not s.isConsumer: return rsNotConsumer
@@ -2560,7 +2767,7 @@ when shmGSetSupported:
     scheduleHook(spBeforeLivenessRearm)
     storeU64Relaxed(b, ShOffConsumerBoot, s.boot)
     storeU64Relaxed(b, ShOffConsumerPid, currentPid())
-    storeU64Release(b, ShOffConsumerAlive, 1)
+    storeU64Release(b, ShOffConsumerAlive, next)
     scheduleHook(spBeforeGenerationPublish)
     storeU64Release(b, ShOffGeneration, next)   # COMMIT
     scheduleHook(spAfterGenerationPublish)

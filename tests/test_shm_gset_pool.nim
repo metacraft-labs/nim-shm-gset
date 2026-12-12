@@ -1005,12 +1005,20 @@ suite "the lease's final union":
     let got = namesOf(gLeaseFinal)
     check (deps - got).len == 0
     check(late in got or not gLeaseFinal.complete)  # PRIMARY ASSERTION
-    # Admission stays closed for the rest of this action.
-    check pr.emit(bytesOf("a0/after/the/final/union.h")) == emConsumerGone
     pr.detach()
     let again = l.collectFinal(leaseDrainBound)
     check again.complete
     check namesOf(again) == deps + toHashSet([late])
+    # Admission stays closed for the rest of this action. A producer that
+    # emits now is refused, and its element is missing from every union of
+    # this action, so the next one says it is incomplete.
+    var tardy = attachProducer(anchor)
+    check tardy.available
+    check tardy.emit(bytesOf("a0/after/the/final/union.h")) == emConsumerGone
+    tardy.detach()
+    let after = l.collectFinal(leaseDrainBound)
+    check (not after.complete)
+    check namesOf(after) == deps + toHashSet([late])
     l.release()
     # A spent lease has no union to give, and says so.
     let spent = l.collectFinal(leaseDrainBound)

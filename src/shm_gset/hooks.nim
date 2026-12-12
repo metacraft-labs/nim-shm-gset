@@ -85,6 +85,15 @@ type
     # Appended so every earlier point keeps its ordinal.
     spAfterInFlightRaise  ## counted in flight; about to read the liveness
                           ## token (admission-checked forms) and reserve
+    # --- generation seams ---
+    # Fire in an insert that found an empty slot under the generation it read:
+    # before it raises the in-flight count, and after its arena reserve has
+    # succeeded but before it writes the record. They are how a test holds an
+    # insert across a recycle of the chain at the two points where it has not
+    # yet been counted, and where it owns arena bytes it has not yet written.
+    # Appended so every earlier point keeps its ordinal.
+    spBeforeInFlightRaise ## found an empty slot; not yet counted in flight
+    spAfterArenaReserve   ## arena bytes reserved; record not yet written
 
   ScheduleHook* = proc (point: SchedulePoint) {.gcsafe, raises: [].}
 

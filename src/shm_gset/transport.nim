@@ -95,7 +95,9 @@ proc emit*[K](p: var SetProducerT[K]; blob: openArray[byte]): EmitStatus =
   ## admission (`collectFinal`, `markConsumerGone`, `finish`, the pool's
   ## `release`) it returns `emConsumerGone` and publishes nothing, a duplicate
   ## included, and an emit admitted before the close is one `collectFinal`
-  ## waits for.
+  ## waits for. A refusal is counted, so a final union taken after it reports
+  ## itself incomplete: the refused element is not in it. The same holds for
+  ## an emit whose generation the host has recycled (`reset`) under it.
   if not p.s.available: return emUnavailable
   if p.maxElementBytes > 0 and blob.len > p.maxElementBytes:
     return emOversize
@@ -118,7 +120,8 @@ proc emitNoGrow*[K](p: var SetProducerT[K]; blob: openArray[byte]): EmitStatus =
   ## Admission-checked like `emit` (`insertNoGrowIfConsumerAlive`: atomics on
   ## shard0's copied mapping only, so still signal-safe). An element published
   ## after the consumer took its final union would be in no union and in no
-  ## counter, so once admission is closed this returns `emConsumerGone` too.
+  ## counter, so once admission is closed this returns `emConsumerGone` too,
+  ## and the refusal is counted as `emit`'s is.
   if p.maxElementBytes > 0 and blob.len > p.maxElementBytes:
     return emOversize
   var gone = false
@@ -167,7 +170,8 @@ proc collectFinal*[K](h: var SetHostT[K]; bound: Duration): FinalUnion =
   ## drain (wait up to `bound` until the producer registry shows no live
   ## producer and no insert is in flight), then walk every shard once. The
   ## elements come back either way; `complete` is false when the drain did not
-  ## finish within `bound`, and the caller then reports the evidence as
+  ## finish within `bound` or an emit was refused under this generation (its
+  ## element is missing), and the caller then reports the evidence as
   ## incomplete (`mcIncomplete`), never as final. Read `growthFailures` after
   ## it, as before. `finish` follows; see `shm_gset.collectFinal`.
   h.s.collectFinal(bound)

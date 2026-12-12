@@ -662,8 +662,9 @@ proc collectFinal*(l: var SetLease; bound: Duration): FinalUnion =
   ## closes admission (a producer of this action that emits afterwards gets
   ## `emConsumerGone`), drains for up to `bound` (no live producer in the
   ## registry, no insert in flight) and then walks every shard once;
-  ## `complete` is false when the drain did not finish. Call it before
-  ## `release`, which ends the action.
+  ## `complete` is false when the drain did not finish or an emit was refused
+  ## (its element is missing). Call it before `release`, which ends the
+  ## action.
   ##
   ## OWNER-ONLY, the fifth entry point in the header's table. Closing admission
   ## mutates the chain: from a fork child holding an inherited lease it would

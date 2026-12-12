@@ -182,7 +182,7 @@ suite "a header-layout skew is diagnosable":
       shard0ArenaCap = 4096)
     check host.available
     check shardLayoutRevision(host.path0) == int(ShmGSetLayoutRevision)
-    check int(ShmGSetLayoutRevision) == 3
+    check int(ShmGSetLayoutRevision) == 4
 
     let (outp, code) = runV2Status(@["produce", host.path0, "old-build-dep"])
     check code == 10                            # PRIMARY ASSERTION: it refused
@@ -207,7 +207,7 @@ suite "a header-layout skew is diagnosable":
 
   test "a current producer against a rev-2 chain reports afLayoutSkew":
     # The mirror direction, and the one a build can actually report on: this
-    # build knows it speaks revision 3 and can see the file says revision 2.
+    # build knows it speaks revision 4 and can see the file says revision 2.
     let dir = freshDir("newold")
     defer: removeDir(dir)
     let path0 = dir / "old.shard0"
@@ -223,6 +223,36 @@ suite "a header-layout skew is diagnosable":
     check p.emit(bytesOf("x")) == emUnavailable # behaviour UNCHANGED
     check shardLayoutRevision(path0) == 2
     check shardLayoutRevision(path0) != int(ShmGSetLayoutRevision)
+    p.detach(); s.detach()
+
+  test "a rev-3 chain is layout skew too, and names its revision":
+    # Revision 4 changed what the liveness token holds (the admitted
+    # generation, not 1) and added the admission counts. A revision-3 host's
+    # chain read by this build, or this build's chain read by a revision-3
+    # producer, would misread both, so the two must refuse each other. This
+    # build's side: a chain whose magic says revision 3 is a layout skew.
+    let dir = freshDir("v3")
+    defer: removeDir(dir)
+    var c = createSet(dir, "edge", "v3-run", shard0Cap = 64,
+      shard0ArenaCap = 4096)
+    check c.available
+    let path0 = c.path0
+    c.detach()
+    var data = readFile(path0)
+    var magic: uint64
+    copyMem(addr magic, addr data[0], 8)
+    check magic == ShmGSetMagic
+    magic = ShmGSetMagicV3
+    copyMem(addr data[0], addr magic, 8)
+    writeFile(path0, data)
+    check shardLayoutRevision(path0) == 3
+    var s = attachSet(path0)
+    check (not s.available)
+    check s.attachFailure == afLayoutSkew       # PRIMARY ASSERTION
+    var p = attachProducer(path0)
+    check (not p.available)
+    check p.attachFailure == afLayoutSkew       # PRIMARY ASSERTION (transport)
+    check p.emit(bytesOf("x")) == emUnavailable
     p.detach(); s.detach()
 
   test "a rev-1 chain is layout skew too, and names its revision":

@@ -126,7 +126,7 @@ suite now runs NATIVELY ON WINDOWS as well, so the count is per-platform:
 
 | platform | `[OK]` | `[FAILED]` | `[SKIPPED]` | not-applicable |
 |---|---|---|---|---|
-| Linux x86-64 (counted 2026-12-12) | 177, of which 2 are `EXPECTED FAILURE` cases (176 measured: the soak's recycle oracle failed in that run, as it does at 432d98f, before any of the final-union changes) | 0 | 0 | 0 |
+| Linux x86-64 (counted 2026-12-12) | 183, of which 2 are `EXPECTED FAILURE` cases (182 measured: the soak's recycle oracle failed in that run, as it does at 432d98f, before any of the final-union changes) | 0 | 0 | 0 |
 | Windows x86-64 (2026-09-14, not re-measured since) | 112 | 0 | 0 | 3 |
 
 Two of the Linux `[OK]` lines are known defects held as strict expected

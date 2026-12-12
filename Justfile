@@ -34,10 +34,10 @@ nim_flags := "--hints:off --threads:on --warning:BareExcept:off --path:src --pat
 #
 # THE COUNT IS NOW PER-PLATFORM, because the suite runs natively on Windows too:
 #
-#   Linux   x86-64   177 [OK]  0 [FAILED]  0 [SKIPPED]  (counted 2026-12-12)
+#   Linux   x86-64   183 [OK]  0 [FAILED]  0 [SKIPPED]  (counted 2026-12-12)
 #                    of which 2 are `[OK] EXPECTED FAILURE: ...` cases.
-#                    176 of them were measured: the soak's recycle oracle
-#                    (the 177th) failed in that run, as it does at 432d98f,
+#                    182 of them were measured: the soak's recycle oracle
+#                    (the 183rd) failed in that run, as it does at 432d98f,
 #                    before any of the final-union changes.
 #   Windows x86-64   112 [OK]  0 [FAILED]  0 [SKIPPED]  + 3 NOT-APPLICABLE
 #                    (2026-09-14; NOT re-measured since)

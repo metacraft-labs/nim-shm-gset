@@ -50,9 +50,10 @@ regardless of write order, writer, or duplication.
   allocation on insert). A record is reserved before its slot is claimed, so
   arena use is the distinct elements plus the records of inserts that lost the
   slot race to an equal element or died between reserve and publish. Those
-  records are unreachable and are reclaimed by the next reset; an arena that runs
-  out grows the chain like a full table does, and a chain that cannot grow
-  reports saturation.
+  records are unreachable and are reclaimed by the next reset (later, when an
+  insert was still running across that reset: "An insert that spans a reset");
+  an arena that runs out grows the chain like a full table does, and a chain
+  that cannot grow reports saturation.
 - **Single-threaded final merge**: the reader unions all shards into the
   authoritative distinct set. The final union is taken by `collectFinal`
   (see "The final union" below), which first closes admission and waits for
@@ -217,7 +218,7 @@ hand-rolled host that forgets to register its consumer.
 
 ### Header layout revisions
 
-The shard header layout has three revisions, recorded in the magic word
+The shard header layout has four revisions, recorded in the magic word
 (`shardLayoutRevision`):
 
 - **revision 1** — the run identity is part of the shard file NAME, with a
@@ -225,7 +226,19 @@ The shard header layout has three revisions, recorded in the magic word
 - **revision 2** — the run identity moved into a 256-byte header ("`runId` is
   out of the filename"), so the name carries only scoping and staleness;
 - **revision 3** — every slot entry is generation-stamped, which is what makes
-  `reset` O(1) ("Reset and recycling").
+  `reset` O(1) ("Reset and recycling");
+- **revision 4** — the final union ("The final union"): the consumer-liveness
+  token holds the generation it admits instead of 1, and the header gained the
+  count of inserts in flight, the stale in-flight count and the count of
+  refused emits, in words that were reserved. Sizes and offsets are otherwise
+  unchanged.
+
+A producer and a host built from different revisions refuse each other
+(`afLayoutSkew`) instead of misreading the header: a revision-3 producer would
+take any nonzero token for "alive" and would neither count its writes in flight
+nor be refused after the close. **Rebuild both** when the revision moves; a
+deployment that rebuilds only one side sees every attach refused as a layout
+skew ("Version skew is diagnosable").
 
 The recycling pool (`shm_gset/pool`) is built on revision 3 and does not
 change the layout.
@@ -312,8 +325,10 @@ producer then fills: its insert returns `isInserted`, and the element is in
 neither the walk nor any loss counter. So the union that is evidence is taken
 by one operation, `collectFinal(bound)`, in three steps:
 
-1. **Close admission.** Mark the consumer gone, so that every insert that
-   starts afterwards fails with `emConsumerGone` instead of succeeding.
+1. **Close admission.** Mark the consumer gone, so that every `emit` and
+   `emitNoGrow` that starts afterwards fails with `emConsumerGone` instead of
+   succeeding. These are the admission-checked inserts
+   (`insertIfConsumerAlive` and `insertNoGrowIfConsumerAlive` in the core).
 2. **Drain.** Wait, up to `bound`, until no insert that started before the
    close is still in flight: the producer registry shows no live producer and
    the chain's count of inserts in flight, which every insert raises before its
@@ -324,8 +339,18 @@ by one operation, `collectFinal(bound)`, in three steps:
 If the drain does not finish within `bound` (a producer that is still alive,
 or one the registry does not track), step 3 still runs and returns
 `complete = false`: the caller reports the evidence as incomplete
-(`mcIncomplete`), never as final. An insert that returned `isInserted` is
-therefore in a complete result, and an incomplete result says so.
+(`mcIncomplete`), never as final. An `emit` refused with `emConsumerGone`
+before the union is taken does the same, because its element is missing from
+the union. An `emit` that returned `emInserted` is therefore in a complete
+result, and an incomplete result says so.
+
+**Only `emit` and `emitNoGrow` are refused.** The core `insert` and
+`insertNoGrow` are counted in flight, so the drain waits for one that is
+running, but they do not read the liveness token and are **not refused after
+the close**: a producer that inserts through them after the drain gets
+`isInserted` for an element that is not in the union already returned.
+Producers whose late elements must be refused, and counted, use `emit` and
+`emitNoGrow`.
 
 ## Reset and recycling
 
@@ -487,11 +512,13 @@ dependencies can never be attributed to another.
 
 ### The quiescence precondition is the crux
 
-Reset is sound only when **no producer can be mid-insert**. A producer sitting
-between its arena reserve and its slot publish when the generation flips would
-land bytes in the recycled set, and they would be attributed to the *next*
+Reset is sound only when **no producer of the finished action can still
+insert**. A producer still attached when the generation flips reads the new
+generation at its next insert, and its element is attributed to the *next*
 action — a wrong dependency set, the cardinal sin this library exists to
-prevent.
+prevent. (An insert already *running* when the generation flips read the old
+generation. It is kept out of the new set without waiting for it: "An insert
+that spans a reset" below.)
 
 The natural quiescence point is "the monitored process tree has fully exited".
 **That must be checked, not assumed.** The orphaned-descendant incident (see
@@ -552,11 +579,11 @@ becomes visible:
 - **Re-arm the consumer-liveness token.** `markConsumerGone` used to be
   terminal; a recycled chain whose token is still "gone" makes every producer on
   the next action fast-fail with `emConsumerGone` — monitored by nobody,
-  silently. Reset re-arms it and only then publishes the generation, and
-  `consumerAlive` acquire-loads the GENERATION first and the token second, so
-  observing the new generation implies observing the re-armed token. (The
-  transport now also exposes `markConsumerGone` on its own, so an action can be
-  ended without tearing the chain down.)
+  silently. Reset re-arms it with the new generation and only then publishes
+  the generation, and `consumerAlive` acquire-loads the GENERATION first and
+  the token second, so observing the new generation implies observing the
+  re-armed token. (The transport now also exposes `markConsumerGone` on its
+  own, so an action can be ended without tearing the chain down.)
 - **Crash mid-reset must leave the chain fully-old or fully-new**, never half.
   A single release-store of the generation gives that — including for the
   IDENTITY, which is why there are **two runId slots** selected by
@@ -566,6 +593,35 @@ becomes visible:
   window between rewriting it and bumping the generation is a chain whose
   finished action's contents carry the next action's identity.
 - **Wraparound** is refused rather than risked — see above.
+
+### An insert that spans a reset
+
+`reset` refuses while a registered producer is alive, but it does not wait for
+inserts in flight: a producer that died in flight would hold every later reset,
+and an insert through a handle the registry does not show (a fork child's
+inherited copy after its owner detached) is not in the registry anyway. Such
+an insert read the old generation, and it is stopped where it meets the new
+one:
+
+- the liveness token holds the generation it admits (0 once closed), so an
+  `emit` that read the old generation is refused (`emConsumerGone`, counted
+  under the old generation) once the token has been re-armed for the new one;
+- an insert that finds the count of inserts in flight, the arena's bump
+  pointer or a slot already stamped with a newer generation writes nothing and
+  returns `isUnavailable` (`emConsumerGone` for an emit);
+- an insert that reserved its arena bytes under the old generation may still
+  write them after the commit, so the new generation does not rebase an arena
+  while such an insert may be running: its records go above every byte an
+  older insert holds. The older inserts' count moves to a stale in-flight word
+  when the new generation first raises the count, and the arena is rebased
+  again by the first reserve after they have all finished. A producer that
+  dies in that window never finishes, so the chain stops reclaiming arena
+  space and grows instead; the pool retires a grown chain on release
+  (`maxIdleShards`).
+
+What such an insert published under the old generation reads as empty under
+the new one, and a newer generation takes back any slot it claimed, so the
+next action's union and its lookups never see it.
 
 ### The host-side pool — **landed** (`shm_gset/pool`)
 
@@ -766,7 +822,7 @@ That is now decoupled, ahead of recycling as planned:
 
 ### Version skew is diagnosable
 
-A header layout revision has now moved twice, and the first time it broke
+A header layout revision has now moved three times, and the first time it broke
 SILENTLY: a producer built against the other revision simply reported
 "unavailable", the edge graded `mcIncomplete`, and the dependency set came back
 EMPTY with no error anywhere. Conservative — never a false cache hit — but
