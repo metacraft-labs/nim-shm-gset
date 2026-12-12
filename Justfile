@@ -100,9 +100,14 @@ verify_shell := "nix develop --quiet " + justfile_directory() + " --command"
 check-runner-parity:
     bash scripts/check-runner-parity.sh
 
+# This repository is public: refuse any citation of the private planning
+# repositories it was designed in. See scripts/check-no-private-references.sh.
+check-no-private-references:
+    bash scripts/check-no-private-references.sh
+
 # Build + run the full functional + concurrency-verification suite (design spec
 # §4.5). x86-64 Linux. Deterministic — no flaky stress in `test`.
-test: check-runner-parity
+test: check-no-private-references check-runner-parity
     # The OS contract the port rests on, asserted on whichever platform this is
     # running on rather than assumed from documentation: a mapped view outliving
     # its descriptor, a view staying coherent after the name is unlinked (with a

@@ -949,10 +949,9 @@ when shmGSetSupported:
     ## still reads any `GetFileAttributesW` failure (`ERROR_ACCESS_DENIED`,
     ## `ERROR_SHARING_VIOLATION`) as absence, so there a transient probe
     ## failure below the chain count is remembered as retired for the life of
-    ## the handle instead of being re-probed on the next walk. That defect is
-    ## recorded as reprobuild-pm
-    ## `issues/2026-11-20-gset-windows-reader-probe-counts-an-unreadable-shard-as-retired.md`;
-    ## fixing it there makes this memo sound on Windows too.
+    ## the handle instead of being re-probed on the next walk. Making
+    ## `shardFileAbsent` tell those errors apart from `ERROR_FILE_NOT_FOUND` /
+    ## `ERROR_PATH_NOT_FOUND` makes this memo sound on Windows too.
     ##
     ## The memo lives in the handle's `shards` entry for `k` (whose `base` stays
     ## nil), so it survives `reset` (a generation flip touches no shard file)

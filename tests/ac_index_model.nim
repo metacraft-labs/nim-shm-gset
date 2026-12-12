@@ -1,8 +1,9 @@
 ## Reference model of the SECOND key discipline the parameterisation exists for:
-## reprobuild's action-cache index (`reprobuild-specs/Action-Cache-Per-Edge-Store.md`
-## §6.2–6.5). It lives in `tests/` on purpose — `shm_gset` stays domain-free; this
-## is the consumer-side encoding the property suite exercises the structure with,
-## and the shape reprobuild will lift when it integrates.
+## a build engine's action-cache index (a multimap from an action's primary key
+## to its cached results, retired by tombstone). It lives in `tests/` on
+## purpose — `shm_gset` stays domain-free; this is the consumer-side encoding
+## the property suite exercises the structure with, and the shape reprobuild
+## will lift when it integrates.
 ##
 ## NO MOCKS. Everything here is the real encoding over the real structure: real
 ## `mmap`-backed shards, real inserts, real probe-run walks. The only thing this

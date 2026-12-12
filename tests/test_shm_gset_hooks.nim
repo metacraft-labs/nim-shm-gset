@@ -63,8 +63,8 @@ suite "schedule hooks":
 
 # --- the filesystem cost of a reader walk over retired shards -------------
 #
-# Regression cases for reprobuild-pm issue
-# `2026-11-19-a-walk-probes-every-retired-shard-so-zero-syscall-lookups-are-overstated.md`.
+# Regression cases for a defect where a walk probed every retired shard, so a
+# lookup claimed to cost zero syscalls in fact cost one per retired shard.
 #
 # A flattener retires a shard by unlinking its file; the index stays below the
 # chain count for the life of the chain. A handle that never mapped that shard

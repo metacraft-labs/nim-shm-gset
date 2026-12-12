@@ -1,8 +1,8 @@
 # nim-shm-gset
 
-A shared-memory, lock-free, **grow-only set (G-Set)** for Nim — the Candidate-C
-transport of the *io-mon Lossless Event Capture* campaign
-(`reprobuild-specs/io-mon-Lossless-Event-Capture.md`). Sibling to
+A shared-memory, lock-free, **grow-only set (G-Set)** for Nim — the transport
+that [io-mon](https://github.com/metacraft-labs/io-mon) uses to capture a
+monitored process tree's file dependencies without losing events. Sibling to
 [`nim-shm-queue`](../nim-shm-queue); domain-free (the element is an opaque byte
 blob — the consumer supplies the encoding).
 
@@ -264,11 +264,11 @@ the parent's registration. Inheritance alone does not register the child's PID
 and cannot prevent reset once the original producer dies.
 
 **Status: IMPLEMENTED (`reset` + the host-side pool, `shm_gset/pool`).**
-Motivated by hosting the monitor
-in-process (`reprobuild-specs/In-Process-Monitor-Hosting.md`): a long-lived
-daemon that owns the set can hand an already-grown chain to the next action
-instead of creating and growing a fresh one, so grow-only becomes an
-amortisation rather than a per-action cost. A per-action monitor process cannot
+Motivated by hosting the file-access monitor inside a long-lived build daemon
+rather than in one process per action: a long-lived daemon that owns the set
+can hand an already-grown chain to the next action instead of creating and
+growing a fresh one, so grow-only becomes an amortisation rather than a
+per-action cost. A per-action monitor process cannot
 do this — it dies with its segment.
 
 The library offers this directly: **one reset operation that recycles the OS

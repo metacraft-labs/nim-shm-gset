@@ -928,8 +928,8 @@ suite "G. flatten-then-retire never makes an element unobservable":
     after.detach()
     s.detach()
 
-  # G5 and G6 are the regression cases for reprobuild-pm issue
-  # `2026-11-18-action-index-flatten-can-retire-the-live-newest-shard.md`.
+  # G5 and G6 are the regression cases for a defect where an action-index
+  # flatten could retire the live newest shard.
   #
   # `insert` targets the shard the chain COUNT names. `shardCount` (and
   # `items`/`snapshot`) also scan the directory, because a grower links its

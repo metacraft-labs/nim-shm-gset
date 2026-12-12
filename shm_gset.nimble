@@ -23,7 +23,12 @@ requires "nim >= 2.0.0"
 const testFlags = "--hints:off --threads:on --warning:BareExcept:off --path:src --path:tests"
 
 task test, "Build + run the nim-shm-gset test suite":
-  # PARITY GATE FIRST. `just test` and `nimble test` are two runners over one
+  # This repository is public: refuse any citation of the private planning
+  # repositories it was designed in (same gate as the Justfile `test` recipe).
+  # It runs before the parity gate so that a parity failure cannot hide it.
+  exec "bash scripts/check-no-private-references.sh"
+
+  # PARITY GATE NEXT. `just test` and `nimble test` are two runners over one
   # suite, and for months four files (transport, lf5, concurrency, threads — 16
   # cases, including the §4.5 SIGKILL fault-injection battery) were reachable
   # from the Justfile ONLY. This task's own comments stated the rule that

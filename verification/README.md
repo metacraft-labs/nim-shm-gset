@@ -599,7 +599,7 @@ pool model has teeth too"). `tla/shm_gset_keyed.tla`
 models the **keyed** discipline (`primaryKeySpan` selects a sub-range of the
 element, so a whole SET of elements shares one home slot) with tombstone
 eviction, a global generation counter, flattening and retirement — the discipline
-`reprobuild-specs/Action-Cache-Per-Edge-Store.md` §6.1–6.7 specifies.
+a build engine's per-edge action-cache index uses.
 
 The keyed module's invariants, and what each is for:
 

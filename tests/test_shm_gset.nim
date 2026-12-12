@@ -195,8 +195,8 @@ suite "membership + idempotent inserts":
     s.detach()
 
   test "an insert that cannot open the newest shard is SIGNALLED, never silent":
-    # Regression for reprobuild-pm issue
-    # `2026-11-18-gset-insert-saturates-without-signalling-when-the-newest-shard-will-not-open.md`.
+    # Regression: an insert used to saturate WITHOUT signalling when the newest
+    # shard would not open.
     # A file that is not a shard of this chain (another boot's leftover, a
     # layout skew, a file too short for a header) sits at the growth name
     # `.shard1`. Growth finds the name taken and treats it as a racer's shard,
