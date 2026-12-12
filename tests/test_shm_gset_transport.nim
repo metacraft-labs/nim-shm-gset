@@ -1,4 +1,5 @@
-## Common producer/consumer interface (design spec §5) — SET implementation.
+## Common producer/consumer interface (README "The transport interface") — SET
+## implementation.
 ##
 ## Asserts the transport-agnostic surface: the host lifecycle (create → path0 →
 ## snapshot/merge → detach), the producer `emit` status mapping
@@ -90,7 +91,7 @@ proc inheritedInFlightEmit(args: seq[string]) =
 registerChildRole("inheritedInFlightEmit", inheritedInFlightEmit)
 xprocChildEntry()
 
-suite "transport interface (design spec §5)":
+suite "transport interface (common producer/consumer surface)":
   test "host lifecycle + producer emit status mapping":
     let dir = freshDir("emit")
     defer: removeDir(dir)

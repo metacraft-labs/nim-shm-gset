@@ -63,9 +63,9 @@ nim_flags := "--hints:off --threads:on --warning:BareExcept:off --path:src --pat
 # `test-valgrind` IS THE ONE EXCEPTION, and it used to be documented wrongly.
 # The comment here and in verification/README.md both said it ran on the ambient
 # toolchain; it never could, because `valgrind` is not in the workspace shell —
-# it is in THIS repo's flake (flake.nix, "§4.5(g) dynamic tier (previously
-# ambient, now pinned too)"), and the doc was not moved when the package was.
-# Measured on the ambient shell: `just test-valgrind` died with
+# it is in THIS repo's flake (flake.nix, beside `rr` in the Linux-only package
+# list), and the doc was not moved when the package was. Measured on the ambient
+# shell: `just test-valgrind` died with
 # `sh: line 1: valgrind: command not found`, exit 127. Rather than leave a
 # target documented as runnable where it was not, the recipe now takes the
 # valgrind BINARY from the pinned flake via {{verify_shell}} while still
@@ -87,22 +87,29 @@ verify_shell := "nix develop --quiet " + justfile_directory() + " --command"
 
 # TWO RUNNERS, ONE SUITE — and until now nothing checked that they agreed.
 # `just test` compiled 102 [OK] worth of tests and `nimble test` 85: four files
-# (transport, lf5, concurrency, threads — 16 cases, including the whole §4.5
-# SIGKILL fault-injection battery and the LF-1/LF-2 lossless-capture gates) were
-# reachable from THIS file only, for months, while both this recipe and the
-# nimble task carried comments stating the rule that forbids it. The divergence
-# was DISCOVERED (once nimble was finally installed and could be run at all),
-# not caught. This gate re-derives the compiled file set AND the per-file flag
-# set from both runner definitions and fails on any difference — including a
-# test file on disk that neither runner builds. It is the first step of `test`
-# here and the first `exec` of the nimble task, so neither runner can be used
-# while they disagree. See scripts/check-runner-parity.sh.
+# (transport, lf5, concurrency, threads — 16 cases, including the whole SIGKILL
+# fault-injection battery of verification obligation (d) and the LF-1/LF-2
+# lossless-capture gates) were reachable from THIS file only, for months, while
+# both this recipe and the nimble task carried comments stating the rule that
+# forbids it. The divergence was DISCOVERED (once nimble was finally installed
+# and could be run at all), not caught. This gate re-derives the compiled file
+# set AND the per-file flag set from both runner definitions and fails on any
+# difference — including a test file on disk that neither runner builds. It is
+# the first step of `test` here and the first `exec` of the nimble task, so
+# neither runner can be used while they disagree. See
+# scripts/check-runner-parity.sh.
 check-runner-parity:
     bash scripts/check-runner-parity.sh
 
-# Build + run the full functional + concurrency-verification suite (design spec
-# §4.5). x86-64 Linux. Deterministic — no flaky stress in `test`.
-test: check-runner-parity
+# This repository is public: refuse any citation of the private planning
+# repositories it was designed in. See scripts/check-no-private-references.sh.
+check-no-private-references:
+    bash scripts/check-no-private-references.sh
+
+# Build + run the full functional + concurrency-verification suite (README
+# "Verification obligations"). x86-64 Linux. Deterministic — no flaky stress in
+# `test`.
+test: check-no-private-references check-runner-parity
     # The OS contract the port rests on, asserted on whichever platform this is
     # running on rather than assumed from documentation: a mapped view outliving
     # its descriptor, a view staying coherent after the name is unlinked (with a
@@ -124,7 +131,7 @@ test: check-runner-parity
     nim c -r {{nim_flags}} tests/test_shm_gset_lf5.nim
     # Reaper identity: runId lives in the shard HEADER, not the file name —
     # header attribution, appId scoping, both staleness axes, and migration of a
-    # chain written under the pre-HM-1 naming + header layout.
+    # chain written under the revision-1 naming + header layout.
     nim c -r {{nim_flags}} tests/test_shm_gset_reaper_identity.nim
     # Reset / recycling: generation-stamped O(1) recycling, the quiescence
     # refusal (including a detached descendant that outlived its root), the
@@ -143,12 +150,12 @@ test: check-runner-parity
     nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_shm_gset_hooks.nim
     nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_shm_gset_concurrency.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_threads.nim
-    # Host-side recycling POOL (HM-3): growth stops after warmup (measured
-    # against an unpooled baseline in the same run), the structural guarantee
-    # that no caller can acquire a chain that was not reset, N in-flight actions
-    # that never share a chain, the consumer-identity rule for a pooled chain,
-    # and the retry/retire policy for each `ResetStatus` refusal. Plus the three
-    # properties the milestone asserted in prose before it tested them:
+    # Host-side recycling POOL: growth stops after warmup (measured against an
+    # unpooled baseline in the same run), the structural guarantee that no
+    # caller can acquire a chain that was not reset, N in-flight actions that
+    # never share a chain, the consumer-identity rule for a pooled chain, and
+    # the retry/retire policy for each `ResetStatus` refusal. Plus the three
+    # properties the design asserted in prose before it tested them:
     # `release` marking the consumer gone for a late producer, what `close`
     # does and does NOT clean up when a lease was dropped, and that
     # `destroySetPool` frees the pool's own seq buffers (whose valgrind gate is
@@ -158,9 +165,10 @@ test: check-runner-parity
     # generation seam. Without it the file does not compile, so it cannot
     # silently degrade into a weaker run. Must stay in step with the nimble task.
     nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_shm_gset_pool.nim
-    # Soak: the §4.5(f) many-process oracle, plus (HM-3) `recycle_soak` — N
-    # successive recycles through the pool with disjoint input sets, oracle =
-    # each generation's union is EXACTLY its intended set.
+    # Soak: the many-process oracle of verification obligation (f), plus the
+    # pool's `recycle_soak` — N successive recycles through the pool with
+    # disjoint input sets, oracle = each generation's union is EXACTLY its
+    # intended set.
     nim c -r {{nim_flags}} tests/test_shm_gset_soak.nim
     # -d:nimAllocStats instruments the allocator's alloc/dealloc counters, which
     # is what suite E measures. WITHOUT it the runtime returns a zeroed
@@ -169,12 +177,12 @@ test: check-runner-parity
     nim c -r {{nim_flags}} -d:nimAllocStats tests/test_shm_gset_keyed.nim
     nim c -r {{nim_flags}} tests/test_shm_gset_keyed_concurrency.nim
 
-# Sanitizers (design spec §4.5(g)) — TSAN + ASan/UBSan over the single-process
-# thread harness (the algorithm's memory ordering; TSAN does NOT cross the
-# process boundary). `-d:useMalloc` routes Nim allocations through malloc so the
-# sanitizers can track them. `detect_leaks=0`: Nim's runtime intentionally leaves
-# reachable allocations at exit — the active checks are races (TSAN) and
-# buffer/mmap bounds + UB (ASan/UBSan).
+# Sanitizers (verification obligation (g)) — TSAN + ASan/UBSan over the
+# single-process thread harness (the algorithm's memory ordering; TSAN does NOT
+# cross the process boundary). `-d:useMalloc` routes Nim allocations through
+# malloc so the sanitizers can track them. `detect_leaks=0`: Nim's runtime
+# intentionally leaves reachable allocations at exit — the active checks are
+# races (TSAN) and buffer/mmap bounds + UB (ASan/UBSan).
 test-sanitizers:
     nim c {{nim_flags}} --mm:orc -d:useMalloc --debugger:native \
         --passc:-fsanitize=thread --passl:-fsanitize=thread \
@@ -191,9 +199,9 @@ test-sanitizers:
         --passc:-fsanitize=thread --passl:-fsanitize=thread \
         -o:/tmp/shmgset-tsan-keyed tests/test_shm_gset_keyed_concurrency.nim
     TSAN_OPTIONS="halt_on_error=1" /tmp/shmgset-tsan-keyed
-    # The recycling POOL under N in-flight actions (HM-3). This one is NOT about
-    # the segment's atomics — it is about the pool's own Nim-level state, and it
-    # is here because it caught a real defect that every functional assertion
+    # The recycling POOL under N in-flight actions. This one is NOT about the
+    # segment's atomics — it is about the pool's own Nim-level state, and it is
+    # here because it caught a real defect that every functional assertion
     # passed: a `ref` SetPool races its own ORC refcount across host threads
     # (ORC counters are atomic only under -d:gcAtomicArc), which TSAN reports as
     # races on `nimIncRef` / `nimDecRef` from `acquire` / `release` in two
@@ -210,24 +218,25 @@ test-sanitizers:
     TSAN_OPTIONS="halt_on_error=1" /tmp/shmgset-tsan-pool \
         pool_under_concurrency_never_shares_a_chain
 
-# Longer parameterizable many-process soak (design spec §4.5(f)). The default in
-# `test` is a short 2s; use this for a longer bounded run, e.g. `just soak 300`.
-# The multi-HOUR version (hours, on x86 AND ARM64) is a CI concern; this target is
-# the same harness, just run longer.
+# Longer parameterizable many-process soak (verification obligation (f)). The
+# default in `test` is a short 2s; use this for a longer bounded run, e.g.
+# `just soak 300`. The multi-HOUR version (hours, on x86 AND ARM64) is a CI
+# concern; this target is the same harness, just run longer.
 soak seconds="60":
     SHM_GSET_SOAK_SECONDS={{seconds}} nim c -r {{nim_flags}} tests/test_shm_gset_soak.nim
 
-# Valgrind DRD + helgrind (design spec §4.5(g)) — a SECOND, happens-before race
-# detector alongside TSAN, over the single-process thread harness (the SAME
-# atomics that ship). Scaled down via env because the tools add a ~30-50x
-# slowdown. NOTE ON COVERAGE: like TSAN, DRD/helgrind track shadow state by
-# VIRTUAL ADDRESS, and each thread/process `mmap`s the file-backed segment at its
-# OWN base (the real multi-process shape), so these tools cannot observe the
-# cross-mapping shared-segment ordering — they validate thread lifecycle, the
-# process-global temp-name atomic (`gShardTmpSeq`), and the allocator. The
-# cross-mapping release->acquire ordering is proven by the formal/litmus
-# artifacts (verification/) and exercised by the multi-process kill/oracle tests.
-# Both tools run clean (0 errors), so no suppression file is needed.
+# Valgrind DRD + helgrind (verification obligation (g)) — a SECOND,
+# happens-before race detector alongside TSAN, over the single-process thread
+# harness (the SAME atomics that ship). Scaled down via env because the tools
+# add a ~30-50x slowdown. NOTE ON COVERAGE: like TSAN, DRD/helgrind track shadow
+# state by VIRTUAL ADDRESS, and each thread/process `mmap`s the file-backed
+# segment at its OWN base (the real multi-process shape), so these tools cannot
+# observe the cross-mapping shared-segment ordering — they validate thread
+# lifecycle, the process-global temp-name atomic (`gShardTmpSeq`), and the
+# allocator. The cross-mapping release->acquire ordering is proven by the
+# formal/litmus artifacts (verification/) and exercised by the multi-process
+# kill/oracle tests. Both tools run clean (0 errors), so no suppression file is
+# needed.
 #
 # The BINARIES are built with the ambient nim (the build a developer actually
 # produces); only the `valgrind` executable comes from the pinned flake, because
@@ -240,9 +249,9 @@ test-valgrind:
         valgrind --tool=helgrind --error-exitcode=99 /tmp/shmgset-vg-threads
     {{verify_shell}} env SHM_GSET_THREADS=3 SHM_GSET_PER_THREAD=200 \
         valgrind --tool=drd --error-exitcode=99 /tmp/shmgset-vg-threads
-    # MEMCHECK over a complete pool lifecycle (HM-3) — NOT a race check. The
-    # pool object is `allocShared0` memory, which carries no destructor, so a
-    # GC'd field of it that is merely TRUNCATED before `deallocShared`
+    # MEMCHECK over a complete pool lifecycle — NOT a race check. The pool
+    # object is `allocShared0` memory, which carries no destructor, so a GC'd
+    # field of it that is merely TRUNCATED before `deallocShared`
     # (`seq.setLen(0)` keeps the payload buffer) is orphaned: a real
     # 136-bytes-per-pool leak, paid by every host that creates a pool per build
     # or per worker generation. `--errors-for-leak-kinds=definite` fails on
@@ -257,12 +266,12 @@ test-valgrind:
         --errors-for-leak-kinds=definite --error-exitcode=99 \
         /tmp/shmgset-vg-pool
 
-# TLA+/TLC model check of the protocol (design spec §4.5(a)). TLC comes from the
-# pinned flake (see `verify_shell` above). The PlusCal algorithm is already
-# translated (the BEGIN/END TRANSLATION block in shm_gset.tla); after editing the
-# PlusCal, re-translate with `pcal shm_gset.tla`.
-# Proves LOGICAL protocol safety under interleavings; weak-memory sufficiency is
-# the litmus/GenMC job (verification/litmus, verification/core).
+# TLA+/TLC model check of the protocol (verification obligation (a)). TLC comes
+# from the pinned flake (see `verify_shell` above). The PlusCal algorithm is
+# already translated (the BEGIN/END TRANSLATION block in shm_gset.tla); after
+# editing the PlusCal, re-translate with `pcal shm_gset.tla`. Proves LOGICAL
+# protocol safety under interleavings; weak-memory sufficiency is the
+# litmus/GenMC job (verification/litmus, verification/core).
 verify-tla:
     cd verification/tla && {{verify_shell}} \
         tlc -config shm_gset_MC.cfg shm_gset_MC.tla
@@ -275,16 +284,16 @@ verify-tla:
     # Flatten (copy forward -> drain -> retire) racing a concurrent reader.
     cd verification/tla && {{verify_shell}} \
         tlc -workers 4 -config shm_gset_keyed_flat_MC.cfg shm_gset_keyed_flat_MC.tla
-    # RESET / RECYCLING (HM-2): generation-stamped slots, the quiescence refusal
-    # and its seal, and the liveness re-arm ordered before the commit. Checks
-    # no cross-generation leakage, no loss after a reset, and that the liveness
+    # RESET / RECYCLING: generation-stamped slots, the quiescence refusal and
+    # its seal, and the liveness re-arm ordered before the commit. Checks no
+    # cross-generation leakage, no loss after a reset, and that the liveness
     # token is never gone under a generation that is accepting inserts.
     cd verification/tla && {{verify_shell}} \
         tlc -workers 4 -config shm_gset_reset_MC.cfg shm_gset_reset_MC.tla
-    # HOST-SIDE RECYCLING POOL (HM-3): the acquire / reset / lease / release /
-    # retire lifecycle N in-flight actions drive around `reset`. The pool adds
-    # no new SHARED-MEMORY protocol — its only segment operations are the ones
-    # the reset model above and the C11 cores already cover — but it does add a
+    # HOST-SIDE RECYCLING POOL: the acquire / reset / lease / release / retire
+    # lifecycle N in-flight actions drive around `reset`. The pool adds no new
+    # SHARED-MEMORY protocol — its only segment operations are the ones the
+    # reset model above and the C11 cores already cover — but it does add a
     # concurrent LIFECYCLE whose safety properties nothing else states: no two
     # actions share a chain, no chain is ever handed out whose generation did
     # not advance past the one the pool was holding (i.e. it was reset), a
@@ -294,11 +303,11 @@ verify-tla:
     cd verification/tla && {{verify_shell}} \
         tlc -workers 4 -config shm_gset_pool_MC.cfg shm_gset_pool_MC.tla
 
-# The C11 atomics cores (design spec §4.5(a)) as a native functional smoke, plus
-# the RELAXED_SEAL control. The control is expected to REPORT straddles and
-# cross-generation leaks — that is what shows the shipped seq_cst seal/registry
-# handshake is load-bearing rather than decorative — so it never fails the
-# build; only the SHIPPED build's oracles are hard assertions.
+# The C11 atomics cores (verification obligation (a)) as a native functional
+# smoke, plus the RELAXED_SEAL control. The control is expected to REPORT
+# straddles and cross-generation leaks — that is what shows the shipped seq_cst
+# seal/registry handshake is load-bearing rather than decorative — so it never
+# fails the build; only the SHIPPED build's oracles are hard assertions.
 verify-core:
     {{verify_shell}} cc -std=c11 -O2 -pthread -DSTANDALONE \
         -o /tmp/shm_gset_core_run verification/core/shm_gset_core.c
@@ -313,19 +322,19 @@ verify-core:
         -o /tmp/shm_gset_reset_core_tsan verification/core/shm_gset_reset_core.c
     TSAN_OPTIONS="halt_on_error=1" /tmp/shm_gset_reset_core_tsan
 
-# herd7 litmus tests (design spec §4.5(a)), in two tiers: the `C` tests under the
-# C11 LANGUAGE model, and hand-written AArch64 / RISC-V / x86-64 assembly
-# translations under the per-architecture HARDWARE models. The runner checks
-# every result against the expectation the test file declares and fails on a
-# mismatch in EITHER direction — a shipped test that becomes Allowed, or a
+# herd7 litmus tests (verification obligation (a)), in two tiers: the `C` tests
+# under the C11 LANGUAGE model, and hand-written AArch64 / RISC-V / x86-64
+# assembly translations under the per-architecture HARDWARE models. The runner
+# checks every result against the expectation the test file declares and fails
+# on a mismatch in EITHER direction — a shipped test that becomes Allowed, or a
 # -RELAXED-control that becomes Forbidden (which would mean the control no
 # longer shows the shipped ordering is load-bearing).
 verify-litmus:
     {{verify_shell}} verification/litmus/run-litmus.sh
 
-# Stateless model checking of the C11 cores under weak memory (design spec
-# §4.5(a)) — the tier TLA+ cannot reach, because TLC explores sequentially
-# consistent interleavings only.
+# Stateless model checking of the C11 cores under weak memory (verification
+# obligation (a)) — the tier TLA+ cannot reach, because TLC explores
+# sequentially consistent interleavings only.
 #
 # GenMC also closes the `m6` gap: the TLA+ reset model makes `PAttach` atomic, so
 # it cannot express "a producer registered but missed the seal". GenMC runs the
@@ -361,36 +370,38 @@ verify-models:
     {{verify_shell}} nidhuggc --c -- --tso --unroll=5 verification/core/shm_gset_core.c
     {{verify_shell}} nidhuggc --c -- --pso --unroll=5 verification/core/shm_gset_core.c
 
-# CDSChecker (design spec §4.5(a)) — a THIRD independent C11 model checker over
-# the same publish and handshake shapes. These are hand ports rather than the
-# shipped cores, because CDSChecker replaces the atomics and thread APIs; see
-# verification/cdschecker/seal-vs-register.c for why.
+# CDSChecker (verification obligation (a)) — a THIRD independent C11 model
+# checker over the same publish and handshake shapes. These are hand ports
+# rather than the shipped cores, because CDSChecker replaces the atomics and
+# thread APIs; see verification/cdschecker/seal-vs-register.c for why.
 verify-cdschecker:
     {{verify_shell}} verification/cdschecker/run-cdschecker.sh
 
-# Cross-build + run every C11 core for aarch64 under qemu-user (design spec §4.5
-# ARM64 arm). FUNCTIONAL ONLY — qemu-user does not reproduce ARMv8 weak memory;
-# the ARMv8 WEAK-MEMORY coverage is `verify-litmus` (arch/*.AArch64.litmus, under
-# aarch64.cat) and `verify-models` (GenMC under RC11, which is sound for ARMv8
-# via the proven compilation scheme).
+# Cross-build + run every C11 core for aarch64 under qemu-user (the ARM64
+# requirement of README "Verification obligations"). FUNCTIONAL ONLY — qemu-user
+# does not reproduce ARMv8 weak memory; the ARMv8 WEAK-MEMORY coverage is
+# `verify-litmus` (arch/*.AArch64.litmus, under aarch64.cat) and `verify-models`
+# (GenMC under RC11, which is sound for ARMv8 via the proven compilation
+# scheme).
 verify-aarch64:
     nix shell {{justfile_directory()}}#aarch64-cross-env --command \
         verification/core/build-aarch64-qemu.sh
 
-# The whole §4.5 formal / weak-memory tier, in dependency order.
+# The whole formal / weak-memory tier, in dependency order.
 verify: verify-tla verify-core verify-litmus verify-models verify-cdschecker verify-aarch64 verify-generation-publisher verify-publisher-ownership
 
 # rr chaos-mode record + deterministic replay of the multi-process fork oracle
-# (design spec §4.5(f)). Explores rare fork/grow interleavings under a randomised
-# scheduler; every recording asserts `snapshot == union(intended)`. rr needs a HW
-# CPU-cycle counter; on Intel hybrid parts pass RR_BIND_CPU to pin a P-core (the
-# script defaults to cpu0). Tune with RR_CHAOS_ITERS / SHM_GSET_SOAK_SECONDS.
-# The harness is built with the ambient nim; the rr BINARY comes from this repo's
-# pinned flake (see the note at the top of this file, and SHM_GSET_RR to override).
+# (verification obligation (f)). Explores rare fork/grow interleavings under a
+# randomised scheduler; every recording asserts `snapshot == union(intended)`.
+# rr needs a HW CPU-cycle counter; on Intel hybrid parts pass RR_BIND_CPU to pin
+# a P-core (the script defaults to cpu0). Tune with RR_CHAOS_ITERS /
+# SHM_GSET_SOAK_SECONDS. The harness is built with the ambient nim; the rr
+# BINARY comes from this repo's pinned flake (see the note at the top of this
+# file, and SHM_GSET_RR to override).
 test-rr:
     bash verification/run-rr-chaos.sh
 
-# Build + run the M1 transport head-to-head benchmark (needs nim-shm-queue).
+# Build + run the transport head-to-head benchmark (needs nim-shm-queue).
 bench:
     nim c -r {{nim_flags}} -d:release --path:../nim-shm-queue/src \
         benchmarks/bench_transports.nim

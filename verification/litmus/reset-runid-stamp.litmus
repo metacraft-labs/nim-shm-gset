@@ -2,7 +2,7 @@ C reset-runid-stamp
 (*
  * nim-shm-gset RESET: the run-identity re-stamp -> generation publish
  * (src/shm_gset.nim `writeRunIdSlot` -> `headerRunId` / `readAnchorRunId`),
- * design spec §4.5(a), HM-2.
+ * verification obligation (a).
  *
  * There are TWO runId slots, selected by the low bit of the generation. `reset`
  * writes the slot the NEXT generation will select — never the one the current

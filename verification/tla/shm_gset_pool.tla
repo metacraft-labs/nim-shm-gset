@@ -1,6 +1,6 @@
 ------------------------------ MODULE shm_gset_pool ------------------------------
 (***************************************************************************)
-(* TLA+ model of the HOST-SIDE RECYCLING POOL (HM-3), `src/shm_gset/pool.nim`.*)
+(* TLA+ model of the HOST-SIDE RECYCLING POOL, `src/shm_gset/pool.nim`.      *)
 (*                                                                          *)
 (* WHY THIS EXISTS, and what it is NOT. The pool adds no new SHARED-MEMORY  *)
 (* protocol: the only segment operations it performs are `createSet`,       *)
@@ -148,8 +148,9 @@ WAcquireIdle(w, c) ==
     /\ UNCHANGED << lastRel, cbusy, cuntracked, wrounds >>
 
 \* rsBusyProducers: TRANSIENT. Count it and put the chain back; retire only
-\* when the budget is exhausted, because a producer that never exits (the §4.1
-\* detached-descendant shape) would otherwise wedge the pool on this chain.
+\* when the budget is exhausted, because a producer that never exits (the
+\* orphaned-descendant shape of README "Design background") would otherwise
+\* wedge the pool on this chain.
 WRefuseBusy(w, c) ==
     /\ WantsWork(w)
     /\ cstate[c] = "idle"

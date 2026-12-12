@@ -1,8 +1,9 @@
 # GenMC — stateless model checker for C11 programs under weak memory.
 #
-# NOT in nixpkgs (checked against this flake's pin). This is the tool the design
-# spec §4.5(a) names first for "stateless model checking under weak memory of
-# the extracted C11 atomics core", and it is the ONLY artifact in this repo that
+# NOT in nixpkgs (checked against this flake's pin). This is the first tool
+# verification obligation (a) (README "Verification obligations") names for
+# "stateless model checking under weak memory of the extracted C11 atomics
+# core", and it is the ONLY artifact in this repo that
 # can express the `m6` gap: TLA+ models `PAttach` atomically, so it cannot even
 # state "a producer registered but missed the seal"; GenMC runs the real C11
 # core, so it can.

@@ -10,7 +10,8 @@ C slot-publish-RELAXED-control
  * EXPECTED: herd7 -model aarch64 / riscv -> "Sometimes" (outcome ALLOWED, i.e.
  * the bug would be reachable without the shipped ordering). Under x86-TSO the
  * store->store and load->load are not reordered, so it stays Never there — the
- * exact "passes on x86, faults on ARM" trap §4.5 warns about.
+ * exact "passes on x86, faults on ARM" trap the ARM64 requirement (top-level
+ * README) warns about.
  *)
 {
   rec_fp = 0;

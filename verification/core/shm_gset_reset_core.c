@@ -1,7 +1,7 @@
 /*
  * shm_gset_reset_core.c — the extracted C11 atomics core of nim-shm-gset's
- * RESET / RECYCLING protocol (HM-2), for stateless model checking under weak
- * memory (design spec io-mon-Lossless-Event-Capture §4.5(a)).
+ * RESET / RECYCLING protocol, for stateless model checking under weak memory
+ * (verification obligation (a) in the top-level README).
  *
  * It reproduces, with the SAME memory orders as src/shm_gset.nim, the five
  * load-bearing atomic sites recycling adds, on a deliberately tiny

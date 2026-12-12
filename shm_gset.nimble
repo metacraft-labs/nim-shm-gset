@@ -23,11 +23,17 @@ requires "nim >= 2.0.0"
 const testFlags = "--hints:off --threads:on --warning:BareExcept:off --path:src --path:tests"
 
 task test, "Build + run the nim-shm-gset test suite":
-  # PARITY GATE FIRST. `just test` and `nimble test` are two runners over one
+  # This repository is public: refuse any citation of the private planning
+  # repositories it was designed in (same gate as the Justfile `test` recipe).
+  # It runs before the parity gate so that a parity failure cannot hide it.
+  exec "bash scripts/check-no-private-references.sh"
+
+  # PARITY GATE NEXT. `just test` and `nimble test` are two runners over one
   # suite, and for months four files (transport, lf5, concurrency, threads — 16
-  # cases, including the §4.5 SIGKILL fault-injection battery) were reachable
-  # from the Justfile ONLY. This task's own comments stated the rule that
-  # forbids it; nothing checked it. Now something does.
+  # cases, including the SIGKILL fault-injection battery of verification
+  # obligation (d)) were reachable from the Justfile ONLY. This task's own
+  # comments stated the rule that forbids it; nothing checked it. Now something
+  # does.
   exec "bash scripts/check-runner-parity.sh"
 
   # The OS contract the port rests on, asserted on whichever platform this is
@@ -59,25 +65,26 @@ task test, "Build + run the nim-shm-gset test suite":
   exec "nim c -r " & testFlags & " tests/test_shm_gset_lf5.nim"
   # Reaper identity: the runId lives in the shard HEADER, not the file name —
   # header attribution, appId scoping, both staleness axes, and migration of a
-  # chain written under the pre-HM-1 naming + header layout.
+  # chain written under the revision-1 naming + header layout.
   exec "nim c -r " & testFlags & " tests/test_shm_gset_reaper_identity.nim"
-  # Reset / recycling (HM-2): generation-stamped O(1) recycling, the quiescence
-  # refusal (including a detached descendant that outlived its root), the
+  # Reset / recycling: generation-stamped O(1) recycling, the quiescence refusal
+  # (including a detached descendant that outlived its root), the
   # consumer-liveness re-arm, and SIGKILL at every one of reset's publish
   # points. `-d:shmGSetScheduleHooks` is REQUIRED, not decorative — the file
   # does not compile without the kill-injection seams and the generation seam,
   # so this cannot silently degrade into a weaker run.
   exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_shm_gset_reset.nim"
-  # Version-skew diagnostic (HM-2). The rev-2 PEER is a SEPARATE binary on
-  # purpose: a version skew is a disagreement between two builds and cannot be
-  # exercised from inside one. Build it first; the test fails loudly (never
-  # skips) if it is missing.
+  # Version-skew diagnostic. The rev-2 PEER is a SEPARATE binary on purpose: a
+  # version skew is a disagreement between two builds and cannot be exercised
+  # from inside one. Build it first; the test fails loudly (never skips) if it
+  # is missing.
   exec "nim c " & testFlags & " -o:tests/helpers/v2_producer tests/helpers/v2_producer.nim"
   exec "nim c -r " & testFlags & " tests/test_shm_gset_version_skew.nim"
   # The same suite compiled with the deterministic schedule hooks enabled, to
   # prove the test-only seams compile and stay behaviour-preserving.
   exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_shm_gset_hooks.nim"
-  # The §4.5 multi-process fault-injection battery: SIGKILL at
+  # The multi-process fault-injection battery of verification obligation (d):
+  # SIGKILL at
   # `spBeforeSlotCas` / `spBeforeArenaPublish` / `spBeforeShardLink` /
   # `spBeforeChainBump`, two producers linking a shard concurrently with no
   # leaked file, position-independence at a deliberately different mmap base,
@@ -90,12 +97,12 @@ task test, "Build + run the nim-shm-gset test suite":
   # `test-sanitizers` and `test-valgrind` build under TSAN / ASan / helgrind /
   # DRD, so it must be exercised by both runners, not one.
   exec "nim c -r " & testFlags & " tests/test_shm_gset_threads.nim"
-  # Host-side recycling POOL (HM-3): growth stops after warmup (measured against
-  # an unpooled baseline in the same run), the structural guarantee that no
-  # caller can acquire a chain that was not reset, N in-flight actions that
-  # never share a chain, the consumer-identity rule for a pooled chain, and the
-  # retry/retire policy for each `ResetStatus` refusal. Plus the three
-  # properties the milestone asserted in prose before it tested them:
+  # Host-side recycling POOL: growth stops after warmup (measured against an
+  # unpooled baseline in the same run), the structural guarantee that no caller
+  # can acquire a chain that was not reset, N in-flight actions that never share
+  # a chain, the consumer-identity rule for a pooled chain, and the retry/retire
+  # policy for each `ResetStatus` refusal. Plus the three properties the design
+  # asserted in prose before it tested them:
   # `release` marking the consumer gone for a late producer, what `close`
   # does and does NOT clean up when a lease was dropped, and that
   # `destroySetPool` frees the pool's own seq buffers (the valgrind gate for
@@ -105,9 +112,9 @@ task test, "Build + run the nim-shm-gset test suite":
   # `rsGenerationExhausted` policy case needs the compile-time-gated generation
   # seam, so the file does not compile without it and cannot silently degrade.
   exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_shm_gset_pool.nim"
-  # The many-process soak oracle, which now also carries HM-3's `recycle_soak`:
-  # N successive recycles through the pool with disjoint input sets, oracle =
-  # each generation's union is EXACTLY its intended set.
+  # The many-process soak oracle, which now also carries the pool's
+  # `recycle_soak`: N successive recycles through the pool with disjoint input
+  # sets, oracle = each generation's union is EXACTLY its intended set.
   exec "nim c -r " & testFlags & " tests/test_shm_gset_soak.nim"
   # Algorithmic properties of the parameterised key discipline (probe-run
   # completeness, tombstone ordering, flatten/retire) plus its concurrency

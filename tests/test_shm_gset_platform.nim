@@ -8,11 +8,12 @@
 ## list instead of each being described in its own terms.
 ##
 ## The sharp one is the durability contract, "PERSISTS == THE FILE EXISTS",
-## decoupled from the mapping count (design spec §4.3.2). On POSIX it is free.
-## Win32 is widely believed to forbid it outright — "you cannot delete or rename
-## over a file while a view of it is mapped" — and that belief is why the port
-## was expected to need a weaker guarantee. It is wrong: the restriction belongs
-## to the SHARE MODE, not to the mapping, and `FILE_SHARE_DELETE` removes it.
+## decoupled from the mapping count (README "Cross-OS lifetime"). On POSIX it
+## is free. Win32 is widely believed to forbid it outright — "you cannot delete
+## or rename over a file while a view of it is mapped" — and that belief is why
+## the port was expected to need a weaker guarantee. It is wrong: the
+## restriction belongs to the SHARE MODE, not to the mapping, and
+## `FILE_SHARE_DELETE` removes it.
 ## `a mapped view stays coherent after the name is unlinked` below is the same
 ## test on both platforms and passes on both, which is what lets the contract be
 ## met identically rather than reinterpreted.
@@ -160,8 +161,8 @@ suite "the mapping contract":
     closeFile(g)
 
   test "two independent views of one file are coherent at different bases":
-    # The primitive-level statement of position independence (design spec
-    # §4.5(b)): the segment may land anywhere, so nothing in it may be an
+    # The primitive-level statement of position independence (verification
+    # obligation (b)): the segment may land anywhere, so nothing in it may be an
     # absolute address.
     let dir = freshDir("twoviews")
     defer: removeDir(dir)
@@ -391,10 +392,10 @@ suite "the boot-identity contract":
 suite "the chosen-base contract":
 
   test "a mapping can be forced to a base the caller picked":
-    # §4.5(b) at the primitive level, and the one place the two platforms differ
-    # in what they will ACCEPT rather than in what they do: POSIX `MAP_FIXED`
-    # needs page alignment, `MapViewOfFileEx` needs the 64 KiB allocation
-    # granularity and rejects a merely page-aligned base outright.
+    # Verification obligation (b) at the primitive level, and the one place the
+    # two platforms differ in what they will ACCEPT rather than in what they do:
+    # POSIX `MAP_FIXED` needs page alignment, `MapViewOfFileEx` needs the 64 KiB
+    # allocation granularity and rejects a merely page-aligned base outright.
     # `shmGSetMapBaseAlignment` is exported so a caller of the test seam can
     # pick a legal address instead of hard-coding a POSIX-legal one.
     check shmGSetMapBaseAlignment > 0
@@ -412,3 +413,78 @@ suite "the chosen-base contract":
     check peek(v, 0) == 0xCAFE_BABE_DEAD_F00D'u64
     unmapShared(v, Sz)
     closeFile(f)
+
+when not defined(windows):
+  # THE REGULAR-FILE CONTRACT. Every file this library opens by name lives in
+  # a directory the processes it serves can write to: io-mon puts the set's
+  # shard files in a monitored command's capture directory, and the command
+  # can replace any of them. POSIX `open(2)` does not return from a read-only
+  # open of a FIFO that has no writer
+  # (https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html,
+  # `O_NONBLOCK`), so a FIFO swapped in for shard0 left a producer that grew
+  # the set blocked for ever in `lockChain`. Measured through io-mon's
+  # `io-mon run` at nim-shm-gset `b95bb35`: the monitored shell sat in
+  # `wait_for_partner` until killed. So `openReadOnly` / `openReadWrite`
+  # open without blocking, and refuse (`InvalidShmFile`) anything `fstat`
+  # on the open descriptor does not call a regular file; a
+  # grower then finds the chain gone and counts a growth failure. A watchdog
+  # alarm turns a regression (an open that never returns) into a failure.
+  proc onOpenWatchdog(sig: cint) {.noconv.} =
+    const msg = "\nWATCHDOG: an open by name blocked on a non-regular file\n"
+    discard posix.write(2, msg.cstring, msg.len)
+    exitnow(3)
+
+  suite "the regular-file contract":
+
+    setup:
+      signal(SIGALRM, onOpenWatchdog)
+      discard alarm(60)
+
+    teardown:
+      discard alarm(0)
+
+    test "openReadOnly and openReadWrite refuse a FIFO without blocking":
+      let dir = freshDir("fifo")
+      defer: removeDir(dir)
+      let path = dir / "shard0"
+      require mkfifo(path.cstring, 0o600.Mode) == 0
+      let ro = openReadOnly(path)
+      check (not ro.isValid)                  # PRIMARY ASSERTION
+      if ro.isValid: closeFile(ro)
+      let rw = openReadWrite(path)
+      check (not rw.isValid)                  # PRIMARY ASSERTION
+      if rw.isValid: closeFile(rw)
+
+    test "a symlink to a FIFO is refused without blocking":
+      let dir = freshDir("linkfifo")
+      defer: removeDir(dir)
+      let fifo = dir / "elsewhere"
+      require mkfifo(fifo.cstring, 0o600.Mode) == 0
+      createSymlink(fifo, dir / "shard0")
+      check (not openReadOnly(dir / "shard0").isValid)   # PRIMARY ASSERTION
+      check (not openReadWrite(dir / "shard0").isValid)  # PRIMARY ASSERTION
+
+    test "a symlink to a regular file still opens both ways":
+      # Links are followed: what is checked is the file the open reached.
+      # io-mon names a chain through a link to its shard in a test of its
+      # forged-pin defence, and the producer must still attach there.
+      let dir = freshDir("link")
+      defer: removeDir(dir)
+      let target = dir / "real.bin"
+      closeFile(makeSized(target, Sz))
+      createSymlink(target, dir / "shard0")
+      let ro = openReadOnly(dir / "shard0")
+      check ro.isValid                                    # PRIMARY ASSERTION
+      if ro.isValid: closeFile(ro)
+      let rw = openReadWrite(dir / "shard0")
+      check rw.isValid                                    # PRIMARY ASSERTION
+      if rw.isValid: closeFile(rw)
+
+    test "lockChain on a FIFO in shard0's place returns no lock, without blocking":
+      let dir = freshDir("lockfifo")
+      defer: removeDir(dir)
+      let path0 = dir / "shard0"
+      require mkfifo(path0.cstring, 0o600.Mode) == 0
+      let lk = lockChain(path0)
+      check (not lk.isValid)                  # PRIMARY ASSERTION
+      unlockChain(lk)

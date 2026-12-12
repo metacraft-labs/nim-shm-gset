@@ -91,10 +91,10 @@ suite "A. the identity instantiation is bit-for-bit the pre-existing structure":
     #
     # RE-BASELINED, deliberately, twice:
     #
-    #  rev 1 → 2 (HM-1) — `runId` moved out of the shard file NAME and into the
+    #  rev 1 → 2 — `runId` moved out of the shard file NAME and into the
     #  header, growing it 128 → 256 bytes and shifting the slot array + arena.
     #
-    #  rev 2 → 3 (HM-2, these digests) — every slot entry became GENERATION
+    #  rev 2 → 3 (these digests) — every slot entry became GENERATION
     #  STAMPED and the header grew 256 → 1472 bytes (the chain generation, the
     #  two alternating runId slots, the producer registry, the attach counters).
     #  Derived from the rev-2 bytes MECHANICALLY, not re-captured: magic low byte
@@ -928,8 +928,8 @@ suite "G. flatten-then-retire never makes an element unobservable":
     after.detach()
     s.detach()
 
-  # G5 and G6 are the regression cases for reprobuild-pm issue
-  # `2026-11-18-action-index-flatten-can-retire-the-live-newest-shard.md`.
+  # G5 and G6 are the regression cases for a defect where an action-index
+  # flatten could retire the live newest shard.
   #
   # `insert` targets the shard the chain COUNT names. `shardCount` (and
   # `items`/`snapshot`) also scan the directory, because a grower links its

@@ -6,7 +6,7 @@
 (* TWO workers so the actions really are in flight together, TWO chains so    *)
 (* the pool can be forced to create a replacement after a retirement, and     *)
 (* TWO rounds each so a chain is genuinely RECYCLED rather than merely used   *)
-(* once — one round could not observe the property this milestone is about.   *)
+(* once — one round could not observe the property the pool is about.         *)
 (* `MaxGen = 3` puts generation exhaustion inside the explored space and      *)
 (* `BusyBudget = 2` puts budget-exhausted retirement inside it too.           *)
 EXTENDS shm_gset_pool

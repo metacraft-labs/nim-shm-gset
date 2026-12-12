@@ -1,4 +1,4 @@
-# nim-shm-gset — formal / weak-memory verification tier (design spec §4.5)
+# nim-shm-gset — formal / weak-memory verification tier
 
 This directory is the **formal and weak-memory** verification tier for the
 lock-free, multi-process, file-backed G-Set in `../src/shm_gset.nim`. It is the
@@ -9,7 +9,12 @@ position-independence tests) and is wired through the `../Justfile`.
 The dangerous bugs in this structure are memory-ordering and interleaving-window
 defects that x86 stress passes for months and that only fault on ARM64, under a
 rare schedule, at a different mmap base, or on an unlucky kill. Functional tests
-alone give false confidence; hence this tier.
+alone give false confidence; hence this tier. The obligations it answers to —
+(a) formal / weak-memory model checking, (b) position independence,
+(c) deterministic schedule races, (d) multi-process SIGKILL fault injection,
+(f) the long randomised soak and (g) dynamic race detectors, plus the ARM64
+requirement — are stated in the top-level README, "Verification obligations",
+and are cited below by letter.
 
 ## Every `just verify-*` tool is PINNED by this repo's own flake
 
@@ -106,8 +111,8 @@ is honest and disappointing.)
 `gcc15Stdenv`, not the pin's default gcc 14, is also load-bearing: gcc 14's TSAN
 runtime dies on this kernel's address-space layout with
 `FATAL: ThreadSanitizer: unexpected memory mapping`, which would have silently
-cost `just verify-core` its §4.5(g) leg. (Re-checked against the pin's own
-gcc 14.3.0: compiles fine, then exits 66 on that FATAL before a single
+cost `just verify-core` its obligation-(g) leg. (Re-checked against the pin's
+own gcc 14.3.0: compiles fine, then exits 66 on that FATAL before a single
 iteration.)
 
 The boundary is *almost* exactly `verify-*`. `just test`, `just soak`,
@@ -148,23 +153,23 @@ it here and in the `Justfile` header rather than carrying the old one forward.
 **There are TWO runners, and until now they ran different suites.** The
 `test` recipe in the `Justfile` and the `test` task in `shm_gset.nimble` are
 both entry points to the same suite, and both files carried comments asserting
-the rule that a required milestone test must not be reachable from one runner
-only. Nothing checked it, and it was false: measured 2026-08-22, `just test`
-reported **101 `[OK]`** and `nimble test` **85**. The missing 16 were four whole
-files registered in the `Justfile` alone —
-`tests/test_shm_gset_concurrency.nim` (9: the §4.5 SIGKILL fault-injection
-battery at `spBeforeSlotCas` / `spBeforeArenaPublish` / `spBeforeShardLink` /
-`spBeforeChainBump`, concurrent double shard-link with no leaked file,
-position-independence at a different mmap base, the arena release-publish
-visibility case, and the reaper `flock` race), `test_shm_gset_transport.nim`
-(4: the LF-1 union gate and the LF-2 `emUnavailable` / `emOversize`
-fail-fasts), `test_shm_gset_lf5.nim` (2) and `test_shm_gset_threads.nim` (1,
-which is also the compilation unit `test-sanitizers` and `test-valgrind`
-build under TSAN / helgrind / DRD). It went unseen for months for a mundane
-reason: `nimble` was in neither the workspace shell nor this flake, so
-`nimble test` exited 127 and the task had only ever been reviewed by READING.
-`nimble` is in `flake.nix` now, the four files are registered, and both runners
-measure **101 / 0 / 0** over the same test-name set.
+the rule that a required test must not be reachable from one runner only.
+Nothing checked it, and it was false: measured 2026-08-22, `just test` reported
+**101 `[OK]`** and `nimble test` **85**. The missing 16 were four whole files
+registered in the `Justfile` alone — `tests/test_shm_gset_concurrency.nim` (9:
+the obligation-(d) SIGKILL fault-injection battery at `spBeforeSlotCas` /
+`spBeforeArenaPublish` / `spBeforeShardLink` / `spBeforeChainBump`, concurrent
+double shard-link with no leaked file, position-independence at a different mmap
+base, the arena release-publish visibility case, and the reaper `flock` race),
+`test_shm_gset_transport.nim` (4: the LF-1 union gate and the LF-2
+`emUnavailable` / `emOversize` fail-fasts), `test_shm_gset_lf5.nim` (2) and
+`test_shm_gset_threads.nim` (1, which is also the compilation unit
+`test-sanitizers` and `test-valgrind` build under TSAN / helgrind / DRD). It
+went unseen for months for a mundane reason: `nimble` was in neither the
+workspace shell nor this flake, so `nimble test` exited 127 and the task had
+only ever been reviewed by READING. `nimble` is in `flake.nix` now, the four
+files are registered, and both runners measure **101 / 0 / 0** over the same
+test-name set.
 
 That is a fix, not a guard, so there is a guard too:
 `scripts/check-runner-parity.sh` re-derives from both files the set of
@@ -186,16 +191,16 @@ checksum afterwards.
 **`test-valgrind` is the exception, and this paragraph used to get it wrong.**
 It was described here and in the `Justfile` as an ambient target, but `valgrind`
 is not in the workspace shell — it is in *this repo's* `flake.nix`, moved there
-when the §4.5(g) dynamic tier was pinned, and neither doc followed it. Measured
-on a bare workspace shell: `just test-valgrind` exited **127** with
+when the obligation-(g) dynamic tier was pinned, and neither doc followed it.
+Measured on a bare workspace shell: `just test-valgrind` exited **127** with
 `sh: line 1: valgrind: command not found`, so the target had been documented as
 runnable where it was not. Fixed in the recipe rather than only in the prose:
 `test-valgrind` still BUILDS its binaries with the ambient nim (the build a
 developer actually produces) and now invokes the valgrind BINARY through the
 pinned flake, so `just test-valgrind` works from a bare workspace shell —
-re-measured after the change, exit 0, helgrind and DRD 0 errors, memcheck
-`All heap blocks were freed`. Rows below that name valgrind therefore say
-"(pinned flake)".
+re-measured after the change, exit 0, helgrind and DRD 0 errors, memcheck `All
+heap blocks were freed`. Rows below that name valgrind therefore say "(pinned
+flake)".
 
 **`test-rr` was the same defect, found by re-running the same measurement.**
 Both this file and the `Justfile` asserted that `rr` is ambient — the `Justfile`
@@ -228,22 +233,22 @@ just verify-aarch64    # cross-build + qemu-user (FUNCTIONAL only)
 | Protocol model, IDENTITY key discipline | TLA+ / TLC (pinned flake) | `just verify-tla` | **RAN — green.** 750 distinct states, depth 30, all invariants (incl. `ProbeRunComplete`) + 2 temporal props hold |
 | Protocol model, KEYED discipline (multimap + tombstones + growth) | TLA+ / TLC | `just verify-tla` | **RAN — green.** 38,151 distinct states, depth 53 |
 | Protocol model, flatten + retire vs a concurrent reader | TLA+ / TLC | `just verify-tla` | **RAN — green.** 51,375 distinct states, depth 71 |
-| **Recycling POOL under N in-flight actions (HM-3)** | TSAN (dev shell) | `just test-sanitizers` | **RAN — 0 races.** Not about the segment's atomics: about the pool's own Nim-level state. It EARNED its place — the pool was first a `ref object`, on which TSAN reports **races on the pool's own refcount** (`nimIncRef`/`nimDecRef` from `acquire`/`release` in two worker threads; ORC counters are atomic only under `-d:gcAtomicArc`), and which crashed in the runtime intermittently — a minority of whole-file runs, sampled between roughly one in six and one in eight — while passing every functional assertion. **The gate is NONZERO vs ZERO, not a count:** TSAN reports per observed schedule, so the number of races on a `ref` build is not a specification, exactly as the `-DRELAXED_SEAL` control's straddle counts are not. The shipped `ptr` + lock-guarded GC'd fields is clean |
+| **Recycling POOL under N in-flight actions** | TSAN (dev shell) | `just test-sanitizers` | **RAN — 0 races.** Not about the segment's atomics: about the pool's own Nim-level state. It EARNED its place — the pool was first a `ref object`, on which TSAN reports **races on the pool's own refcount** (`nimIncRef`/`nimDecRef` from `acquire`/`release` in two worker threads; ORC counters are atomic only under `-d:gcAtomicArc`), and which crashed in the runtime intermittently — a minority of whole-file runs, sampled between roughly one in six and one in eight — while passing every functional assertion. **The gate is NONZERO vs ZERO, not a count:** TSAN reports per observed schedule, so the number of races on a `ref` build is not a specification, exactly as the `-DRELAXED_SEAL` control's straddle counts are not. The shipped `ptr` + lock-guarded GC'd fields is clean |
 | Valgrind DRD + helgrind | `valgrind` (pinned flake; binaries built ambient) | `just test-valgrind` | **RAN — 0 errors** (both tools) |
-| **Pool lifecycle leak gate (HM-3)** | `valgrind` memcheck (pinned flake; binary built ambient) | `just test-valgrind` | **RAN — 0 errors, all heap blocks freed.** `tests/helpers/pool_lifecycle_probe.nim` under `--leak-check=full --errors-for-leak-kinds=definite`. NOT a race check: `SetPoolObj` is `allocShared0` memory with no destructor, so a GC'd field merely TRUNCATED before `deallocShared` is orphaned — 136 bytes definitely lost PER POOL. Quote the per-pool figure, not a whole-program one: `pool_lifecycle_probe.nim` drives TWO pool lifecycles, so reverting the fix measures **272 bytes definitely lost in 2 blocks, `ERROR SUMMARY: 2 errors from 2 contexts`**, exit 99 — the "1 error from 1 context" recorded during the original diagnosis came from a one-pool scratch program that is not what this gate runs |
+| **Pool lifecycle leak gate** | `valgrind` memcheck (pinned flake; binary built ambient) | `just test-valgrind` | **RAN — 0 errors, all heap blocks freed.** `tests/helpers/pool_lifecycle_probe.nim` under `--leak-check=full --errors-for-leak-kinds=definite`. NOT a race check: `SetPoolObj` is `allocShared0` memory with no destructor, so a GC'd field merely TRUNCATED before `deallocShared` is orphaned — 136 bytes definitely lost PER POOL. Quote the per-pool figure, not a whole-program one: `pool_lifecycle_probe.nim` drives TWO pool lifecycles, so reverting the fix measures **272 bytes definitely lost in 2 blocks, `ERROR SUMMARY: 2 errors from 2 contexts`**, exit 99 — the "1 error from 1 context" recorded during the original diagnosis came from a one-pool scratch program that is not what this gate runs |
 | rr chaos record + replay | `rr` (pinned flake; harness built ambient) | `just test-rr` | **RAN — green.** Oracle held across 5 chaos schedules + 1 deterministic replay |
 | Longer bounded soak | Nim (dev shell) | `just soak <secs>` | **RAN — green** (60 s: distinct=7200, growthFailures=0) |
 | C11 atomics core, native | `gcc` (dev shell) | `core/` `-DSTANDALONE` | **RAN — green** (200000 slot-claim races) + TSAN clean |
 | C11 atomics core, aarch64 | cross-gcc + `qemu-aarch64` | `core/build-aarch64-qemu.sh` | **RAN — green, FUNCTIONAL ONLY** (see caveat) |
-| **Reset/recycling protocol (HM-2)** | TLA+ / TLC | `just verify-tla` | **RAN — green.** 901 distinct states, depth 18, 5 safety invariants + 1 temporal property. `just verify-tla` is 4/4 green end to end (750 / 38 151 / 51 375 / 901 distinct states), exit 0 |
-| **Host-side recycling POOL lifecycle (HM-3)** | TLA+ / TLC | `just verify-tla` | **RAN — green.** 7,444 distinct states, depth 15, 8 safety invariants + 1 temporal property. `just verify-tla` is 5/5 green end to end. See "The pool model has teeth" below for the three switched-off mutations and the seven vacuity probes |
+| **Reset/recycling protocol** | TLA+ / TLC | `just verify-tla` | **RAN — green.** 901 distinct states, depth 18, 5 safety invariants + 1 temporal property. `just verify-tla` is 4/4 green end to end (750 / 38 151 / 51 375 / 901 distinct states), exit 0 |
+| **Host-side recycling POOL lifecycle** | TLA+ / TLC | `just verify-tla` | **RAN — green.** 7,444 distinct states, depth 15, 8 safety invariants + 1 temporal property. `just verify-tla` is 5/5 green end to end. See "The pool model has teeth" below for the three switched-off mutations and the seven vacuity probes |
 | **Reset/recycling C11 core, native** | `gcc` | `just verify-core` | **RAN — green** (100 000 barrier-synchronised reset-vs-insert races) + TSAN clean |
 | **Reset core, `-DRELAXED_SEAL` control** | `gcc` | `just verify-core` | **RAN — FAILS AS INTENDED** on x86-64. **NO RANGE IS QUOTED HERE, deliberately — see "why this row no longer states a band" below.** The claim this row supports is qualitative and is the whole of it: the SHIPPED build produces **zero** straddles and **zero** cross-generation leaks; the `-DRELAXED_SEAL` control produces **nonzero on at least one of its two counters** — in practice single to low-double digits per 100 000. Do not read that as "nonzero on both": the independent verification run of 2026-08-22 measured **0 straddles and 39 cross-generation leaks per 100 000** on this machine, so a per-counter zero is not hypothetical, it has been observed. The gate is the DIRECTION, nonzero versus zero, never a count. A **zero from the control is INCONCLUSIVE, not a pass**: the control is a SAMPLER, and the leg that DECIDES this hazard is GenMC (`just verify-models`), which finds it exhaustively under RC11 and returns a counterexample |
 | **Reset core, aarch64** | cross-gcc + `qemu-aarch64` | `just verify-aarch64` | **RAN — green, FUNCTIONAL ONLY** |
 | **Litmus, C11 language model** | herd7 7.58 (packaged here) | `just verify-litmus` | **RAN — 44/44 as declared.** 11 tests × 4 C11 models (`c11_partialSC`, `c11_orig`, `c11_simp`, `rc11`); every shipped test Never, every `-RELAXED-control` Sometimes |
 | **Litmus, ARMv8 / RISC-V / x86-TSO hardware models** | herd7 7.58 | `just verify-litmus` | **RAN — 11/11 as declared.** See the table below; this is the ARMv8 coverage qemu-user could not give |
 | **Insert C11 core under a stateless model checker** | GenMC 0.17.0 (packaged here) | `just verify-models` | **RAN — green.** 12 complete executions under RC11, no errors |
-| **Reset C11 core (HM-2) under a stateless model checker** | GenMC 0.17.0 | `just verify-models` | **RAN — green.** 30,504 complete + 5,808 blocked executions under RC11, no errors |
+| **Reset C11 core under a stateless model checker** | GenMC 0.17.0 | `just verify-models` | **RAN — green.** 30,504 complete + 5,808 blocked executions under RC11, no errors |
 | **Reset core `-DRELAXED_SEAL` under a stateless model checker** | GenMC 0.17.0 | `just verify-models` | **RAN — FAILS AS INTENDED, with a counterexample.** `Error: Safety violation!` on the straddle oracle, with the full execution graph. This is the **`m6`** result: see below |
 | **Insert C11 core, second independent checker** | Nidhugg 0.4 (packaged here) | `just verify-models` | **RAN — green** under `--sc` (6 traces), `--tso` (12), `--pso` (12). Weaker corroboration than the trace counts suggest — read the Nidhugg bullet under "Coverage boundaries" before quoting this row |
 | **Publish + handshake shapes, third independent checker** | CDSChecker (packaged here) | `just verify-cdschecker` | **RAN — 3 of 4.** slot-publish shipped clean; slot-publish RELAXED control correctly buggy (1); seal-vs-register shipped clean. The seal RELAXED control does not run — CDSChecker aborts; see below |
@@ -314,11 +319,11 @@ Error: Safety violation!
 ```
 
 i.e. a producer held an attach across a generation change — the exact
-cross-attribution HM-2 exists to prevent — with a concrete execution graph
-rather than a probability. Line 261 is the straddle counter in `producer()`,
-line 360 the quiescence assertion in the model-checker `main()`; the violated
-property is the QUIESCENCE oracle, not (in this particular graph) the
-per-record cross-generation one. The shipped build over the same 30,504
+cross-attribution reset's quiescence check exists to prevent — with a concrete
+execution graph rather than a probability. Line 261 is the straddle counter in
+`producer()`, line 360 the quiescence assertion in the model-checker `main()`;
+the violated property is the QUIESCENCE oracle, not (in this particular graph)
+the per-record cross-generation one. The shipped build over the same 30,504
 executions finds none.
 
 Two edits to `core/shm_gset_reset_core.c` were needed to make that control
@@ -492,18 +497,18 @@ changed at all.
   herd7 C11 (4 models), herd7 hardware models (3 archs), GenMC's counterexample,
   and real x86-64 silicon.
 
-### The ARM64 requirement (§4.5): what is now satisfied, and what is not
+### The ARM64 requirement: what is now satisfied, and what is not
 
 Stated precisely, because the previous "qemu functional only" wording made this
 look worse than it was and the current position must not make it look better.
 
-| §4.5 ARM64 obligation | Status |
+| ARM64 obligation | Status |
 |---|---|
 | Every release→acquire pair proven under the **ARMv8 memory model** | **SATISFIED.** `arch/MP-shipped.AArch64.litmus` and `arch/SB-sc.AArch64.litmus`, Forbidden under `aarch64.cat`. |
 | The controls proven **ALLOWED** on ARMv8, so the shipped ordering is shown to be load-bearing there and not just on paper | **SATISFIED.** `arch/MP-relaxed.AArch64` and `arch/SB-relacq.AArch64`, Sometimes. |
 | The full C11 core checked under a model sound for ARMv8 | **SATISFIED via GenMC/RC11**, with the caveat above: RC11 entails ARMv8 under the proven lowering; it does not exercise a real ARM64 compiler or kernel. |
 | The full C11 core checked under an explicit **ARM hardware** model | **NOT satisfied.** Nidhugg `--arm` rejects the core's RMWs (above). No packaged tool can do this today. |
-| §4.5(f) **multi-hour randomized soak on ARM64**, comparing against the oracle | **NOT satisfied, and not satisfiable here.** This needs ARM64 silicon (hardware or a CI runner). qemu-user gives functional coverage only. |
+| Obligation (f): **multi-hour randomized soak on ARM64**, comparing against the oracle | **NOT satisfied, and not satisfiable here.** This needs ARM64 silicon (hardware or a CI runner). qemu-user gives functional coverage only. |
 | The Nim library itself (not just the C11 core) exercised on ARM64 | **NOT satisfied.** There is no aarch64 Nim toolchain wired up; `build-aarch64-qemu.sh` cross-builds the C cores only. |
 
 The honest summary: the ARM64 **memory-ordering** obligation is now met
@@ -558,7 +563,7 @@ failures did not produce.
 `core/shm_gset_core.c`'s header suggested `nidhugg --c11`; there is no such
 flag. Nidhugg's models are `--sc/--tso/--pso/--arm/--power`.
 
-The HM-2 litmus additions, and what each pins:
+The reset/recycling litmus additions, and what each pins:
 
 | Test | Shape | Pins |
 |---|---|---|
@@ -599,7 +604,7 @@ pool model has teeth too"). `tla/shm_gset_keyed.tla`
 models the **keyed** discipline (`primaryKeySpan` selects a sub-range of the
 element, so a whole SET of elements shares one home slot) with tombstone
 eviction, a global generation counter, flattening and retirement — the discipline
-`reprobuild-specs/Action-Cache-Per-Edge-Store.md` §6.1–6.7 specifies.
+a build engine's per-edge action-cache index uses.
 
 The keyed module's invariants, and what each is for:
 
@@ -654,7 +659,7 @@ the reader sees it in neither. This is why `withPrimaryKeyHash`, `contains` and
   that SHARE a home slot, with a put/evict/resurrect cycle; no flatten.
 - `tla/shm_gset_keyed_flat_MC.{tla,cfg}` — one producer, flattener and reader, at
   `Cap = 2` so the chain really grows and shard 2 really becomes flattenable.
-- `tla/shm_gset_reset.tla` — model of the RESET / RECYCLING protocol (HM-2):
+- `tla/shm_gset_reset.tla` — model of the RESET / RECYCLING protocol:
   the chain generation, generation-stamped slots, the producer registry and the
   quiescence refusal, the reset seal, and the liveness re-arm ordered before the
   commit. Parameterised on three booleans (`QuiescenceCheck`, `Sealed`,
@@ -664,11 +669,11 @@ the reader sees it in neither. This is why `withPrimaryKeyHash`, `contains` and
   over a 2-slot table, `MaxGen = 3` (two recycles).
 - `tla/shm_gset_reset_probes.tla` — the vacuity + teeth probes below, so they can
   be re-derived rather than taken on faith.
-- `tla/shm_gset_pool.tla` — model of the HOST-SIDE RECYCLING POOL lifecycle
-  (HM-3): acquire / confirmed-reset / lease / release / retire, driven by N
-  in-flight actions. Parameterised on three booleans (`ResetOnAcquire`,
-  `ExclusiveIdle`, `RetireOnPermanent`) so each mechanism can be switched OFF
-  and the resulting violation observed.
+- `tla/shm_gset_pool.tla` — model of the HOST-SIDE RECYCLING POOL lifecycle:
+  acquire / confirmed-reset / lease / release / retire, driven by N in-flight
+  actions. Parameterised on three booleans (`ResetOnAcquire`, `ExclusiveIdle`,
+  `RetireOnPermanent`) so each mechanism can be switched OFF and the resulting
+  violation observed.
 - `tla/shm_gset_pool_MC.{tla,cfg}` — the shipped configuration: two workers,
   two chains, two actions each, `MaxGen = 3`, `BusyBudget = 2`.
 - `tla/shm_gset_pool_probes.tla` — its vacuity probes.
@@ -729,7 +734,7 @@ No producer can ever hold an attach across a generation change. It IS violated
 as soon as either `QuiescenceCheck` or `Sealed` is switched off, which is what
 shows the model can express straddling and that both mechanisms are needed.
 
-## The pool model has teeth too (HM-3)
+## The pool model has teeth too
 
 `tla/shm_gset_pool.tla` models the lifecycle the recycling POOL adds ON TOP of
 `reset`. Stating the scope precisely matters, because it would be easy to read
@@ -740,8 +745,8 @@ this as a second weak-memory artifact and it is not one:
 already modelled by `shm_gset_reset.tla` and already checked under weak memory
 by `core/shm_gset_reset_core.c`, `litmus/reset-*.litmus` and GenMC/RC11. No new
 atomic, no new ordering, no new access pattern; `verify-core`, `verify-litmus`,
-`verify-models` and `verify-cdschecker` are byte-for-byte unchanged by HM-3 and
-their results carry over unaltered. What the pool DOES add is a concurrent
+`verify-models` and `verify-cdschecker` are byte-for-byte unchanged by the pool
+and their results carry over unaltered. What the pool DOES add is a concurrent
 LIFECYCLE — acquire, confirmed reset, lease, release, retire, driven by N
 in-flight actions inside one process behind a mutex — and that lifecycle has
 safety properties no existing artifact states. TLC is the right tool for it

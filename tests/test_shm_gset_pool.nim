@@ -1,4 +1,4 @@
-## HOST-SIDE RECYCLING POOL suite (HM-3) — `src/shm_gset/pool.nim`.
+## HOST-SIDE RECYCLING POOL suite — `src/shm_gset/pool.nim`.
 ##
 ## NOTHING HERE IS MOCKED. Every case runs against real shard files in a real
 ## directory, created by the real `newSetPool` → `acquire` → `startHost` /
@@ -15,39 +15,39 @@
 ## compile-time gated so it cannot ship. Without the flag the file does not
 ## compile, so it cannot silently degrade into a weaker run.
 ##
-## THE FOUR MILESTONE PROPERTIES, and the failure each guards:
+## THE FOUR HEADLINE PROPERTIES, and the failure each guards:
 ##
 ##   1. `pool_stops_growing_after_warmup` — the entire point of recycling, and
 ##      it must be MEASURED. Twelve actions of similar input size through one
 ##      pool must link the shards ONCE; the same twelve actions without the pool
 ##      re-grow the whole chain every time. If this breaks, the pool is a
-##      no-op wrapper around `createSet` and the campaign's latency argument is
-##      gone.
+##      no-op wrapper around `createSet` and the latency argument for pooling
+##      is gone.
 ##   2. `pool_never_hands_out_an_unreset_chain` — the structural guarantee. If
 ##      this breaks, one action is handed another action's evidence: a wrong
 ##      dependency set, the cardinal sin.
 ##   3. `recycle_soak` — many successive recycles, disjoint input sets, exact
 ##      union per generation. Lives in `test_shm_gset_soak.nim` (it is the soak
-##      harness extended, per the milestone) rather than here.
+##      harness extended) rather than here.
 ##   4. `pool_under_concurrency_never_shares_a_chain` — N in-flight actions.
 ##      If this breaks, two actions write into one segment and BOTH dependency
 ##      sets are wrong.
 ##
-## Plus the consumer-identity semantics chosen for the reaper hazard HM-2
-## recorded (`pooled_chain_owner_is_the_pool_process`,
+## Plus the consumer-identity semantics chosen for the reaper hazard the reset
+## work recorded (`pooled_chain_owner_is_the_pool_process`,
 ## `a_fork_child_cannot_touch_the_parents_pooled_chain` and
 ## `a_fork_child_cannot_destroy_the_parents_pool` — one per guarded entry point:
 ## the first two cover `acquire` / `release` / `close` and the lease's
 ## `collectFinal`, the last covers `destroySetPool`, which was untested and
 ## therefore shipped unguarded for a round), and the three `ResetStatus`
-## refusal policies the campaign specified.
+## refusal policies the design calls for.
 ##
 ## And three properties that were ASSERTED IN PROSE before they were tested —
 ## each added after a mutation of the shipped code reddened nothing:
 ##
 ##   - `release_marks_the_consumer_gone_for_a_late_producer` — deleting
 ##     `markConsumerGone` from `release` used to leave the whole suite green,
-##     while the README and the milestone both claimed the behaviour.
+##     while the README and the design both claimed the behaviour.
 ##   - `a dropped lease survives close and is swept by destroySetPool` — the
 ##     honest shape of "close leaves nothing behind", including what it does
 ##     NOT clean up and where that is cleaned up instead.
@@ -175,7 +175,7 @@ proc headerU64(path0: string; off: int): uint64 =
   copyMem(addr result, addr buf[0], 8)
 
 # ---------------------------------------------------------------------------
-# 1. the measured point of the milestone: growth stops after warmup
+# 1. the measured point of the pool: growth stops after warmup
 # ---------------------------------------------------------------------------
 
 suite "recycling actually recycles":
@@ -184,10 +184,10 @@ suite "recycling actually recycles":
     # TWELVE actions of similar input size, not two.
     #
     # WHY TWELVE. The one failure mode this property has is an arena bump
-    # pointer that does not REBASE across generations (HM-2). MEASURED under
-    # THIS test's parameters — shard0Cap 64, arena 2048, 1500 elements an action
-    # — by deleting the rebase from `reserveArena` in a scratch copy of `src/`
-    # and running exactly the loop below:
+    # pointer that does not REBASE across generations. MEASURED under THIS
+    # test's parameters — shard0Cap 64, arena 2048, 1500 elements an action — by
+    # deleting the rebase from `reserveArena` in a scratch copy of `src/` and
+    # running exactly the loop below:
     #
     #   shipped:      4 4 4 4 4 4 4 4 4 4 4 4
     #   no rebase:    4 4 5 5 5 5 5 5 5 5 5 6
@@ -195,16 +195,16 @@ suite "recycling actually recycles":
     # So the growth is NOT periodic: the extra shard first appears on the THIRD
     # fill and the next one only NINE fills later, because what decides when the
     # chain links again is how much of the newest shard's arena a generation
-    # happens to consume. (HM-2's "one shard every second fill" was measured on
-    # a differently-parameterised chain and does not hold here; it is not a
-    # constant of the defect.)
+    # happens to consume. (The reset work's "one shard every second fill" was
+    # measured on a differently-parameterised chain and does not hold here; it
+    # is not a constant of the defect.)
     #
     # Two things follow. A two-round test passes whether or not the property it
-    # names holds, which is exactly what happened in HM-2. And eleven
-    # post-warmup fills is the MARGIN this buys: for the defect above, rounds
-    # 2..11 each redden `perRound[r] == warm` — ten independent failures rather
-    # than one — and a variant with more arena headroom, whose first extra link
-    # lands later, is still caught anywhere up to the eleventh fill.
+    # names holds, which is exactly what happened during the reset work. And
+    # eleven post-warmup fills is the MARGIN this buys: for the defect above,
+    # rounds 2..11 each redden `perRound[r] == warm` — ten independent failures
+    # rather than one — and a variant with more arena headroom, whose first
+    # extra link lands later, is still caught anywhere up to the eleventh fill.
     const
       rounds = 12
       perAction = 1500
@@ -510,10 +510,10 @@ suite "the pool under concurrency":
 suite "a pooled chain is owned by the POOL's process":
 
   test "pooled_chain_owner_is_the_pool_process":
-    # HM-2 flagged that `reset` re-points `ShOffConsumerPid` at the CALLING
-    # process and warned that this could hand the reaper an owner pid that
-    # exits first. Two facts settle it, and both are asserted here rather than
-    # reasoned about:
+    # The reset work flagged that `reset` re-points `ShOffConsumerPid` at the
+    # CALLING process and warned that this could hand the reaper an owner pid
+    # that exits first. Two facts settle it, and both are asserted here rather
+    # than reasoned about:
     #
     #   (a) the reaper does not read that field at all — its owner pid comes
     #       from the shard file's NAME, which `reset` never touches. So a chain
@@ -711,8 +711,9 @@ suite "the pool's policy for each reset refusal":
   test "rsBusyProducers is RETRIED, then the chain is retired":
     # Transient by nature: the refusal clears when those processes exit. But it
     # is not GUARANTEED to clear — a detached descendant that outlives its root
-    # is the §4.1 shape — so an unbounded retry would wedge the pool on one
-    # chain forever. Budgeted retry, then retire.
+    # is the orphaned-descendant shape (README "Design background") — so an
+    # unbounded retry would wedge the pool on one chain forever. Budgeted retry,
+    # then retire.
     let dir = freshDir("busy")
     defer: removeDir(dir)
     var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
@@ -878,7 +879,7 @@ suite "the pool's policy for each reset refusal":
 suite "release ends the action for its producers":
 
   test "release_marks_the_consumer_gone_for_a_late_producer":
-    # THE PROPERTY THE README AND THE MILESTONE BOTH ASSERT, and which nothing
+    # THE PROPERTY THE README AND THE DESIGN BOTH ASSERT, and which nothing
     # tested until now: `release` marks the consumer GONE, so a producer of the
     # FINISHED action that emits afterwards fast-fails with `emConsumerGone`
     # instead of writing into a chain the next action is about to be handed.
@@ -903,8 +904,8 @@ suite "release ends the action for its producers":
     let anchor = l.path0
 
     # A REAL producer of this action that is STILL ATTACHED when the action
-    # ends — the §4.1 shape: a descendant that outlives the tree its root
-    # belonged to and keeps writing.
+    # ends — the orphaned-descendant shape (README "Design background"): a
+    # descendant that outlives the tree its root belonged to and keeps writing.
     var late = attachProducer(anchor)
     check late.available
     check late.emit(bytesOf("during/the/action.h")) == emInserted  # CONTROL:

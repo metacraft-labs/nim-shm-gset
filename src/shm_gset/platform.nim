@@ -12,9 +12,9 @@
 ## ============================================================================
 ##
 ## The durability contract is "PERSISTS == THE FILE EXISTS", decoupled from the
-## mapping count (design spec §4.3.2). On POSIX that is free: `unlink` drops the
-## name while every existing mapping stays live and coherent, and `rename` is
-## atomic.
+## mapping count (README "Cross-OS lifetime"). On POSIX that is free: `unlink`
+## drops the name while every existing mapping stays live and coherent, and
+## `rename` is atomic.
 ##
 ## Win32 is widely believed to forbid this — "you cannot delete or rename over a
 ## file while a view of it is mapped". That is TRUE ONLY IF SOME OPENER WITHHELD
@@ -377,11 +377,43 @@ elif shmGSetPlatformSupported:
   proc openNewExclusive*(path: string): ShmFile =
     ShmFile(open(path.cstring, O_RDWR or O_CREAT or O_EXCL, 0o600))
 
+  proc openRegular(path: string; access: cint): ShmFile =
+    ## Open an EXISTING file by name only if it is a regular file.
+    ##
+    ## The files this library opens by name sit in a directory the processes
+    ## it serves can write to (io-mon keeps the set's shards in a monitored
+    ## command's capture directory), so the name may hold anything they put
+    ## there. A read-only open of a FIFO with no writer does not return
+    ## (POSIX `open(2)`, `O_NONBLOCK`:
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html),
+    ## which left a grower blocked for ever in `lockChain`. So the open is
+    ## non-blocking, and anything `fstat` on the open descriptor does not call
+    ## a regular file is closed and refused (`InvalidShmFile`); callers
+    ## already handle a failed open (the chain is gone, the shard missing or
+    ## unusable). `O_NONBLOCK` changes nothing for a regular file: reads,
+    ## `mmap` and `flock` behave as before (`flock` waits only without
+    ## `LOCK_NB`, whatever the descriptor's flags).
+    ##
+    ## A symbolic link is still followed. The check is on what the open
+    ## reached, so a link to a FIFO is refused like the FIFO itself, while a
+    ## link to a real shard still attaches: io-mon names a chain through such
+    ## a link in a test of its forged-pin defence, where the producer must
+    ## reach the host's set so that its records are graded there.
+    let fd = open(path.cstring, access or O_NONBLOCK)
+    if fd < 0:
+      return InvalidShmFile
+    var st: Stat
+    if fstat(fd, st) != 0 or not S_ISREG(st.st_mode):
+      discard close(fd)
+      errno = ENOENT
+      return InvalidShmFile
+    ShmFile(fd)
+
   proc openReadWrite*(path: string): ShmFile =
-    ShmFile(open(path.cstring, O_RDWR))
+    openRegular(path, O_RDWR)
 
   proc openReadOnly*(path: string): ShmFile =
-    ShmFile(open(path.cstring, O_RDONLY))
+    openRegular(path, O_RDONLY)
 
   proc closeFile*(f: ShmFile) =
     if f.isValid: discard close(cint(f))

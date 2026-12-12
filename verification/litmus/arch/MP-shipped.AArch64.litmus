@@ -1,6 +1,7 @@
 AArch64 shm-gset-MP-shipped
 (*
- * ARMv8 leg of the nim-shm-gset publish->follow pairs (design spec §4.5(a)).
+ * ARMv8 leg of the nim-shm-gset publish->follow pairs (verification
+ * obligation (a), top-level README).
  *
  * WHY THIS FILE EXISTS. The tests in ../*.litmus are `C` litmus tests, so herd7
  * checks them against the C11 LANGUAGE model (c11_partialSC.cat and friends) —

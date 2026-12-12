@@ -1,7 +1,7 @@
 C reset-seal-vs-register
 (*
  * nim-shm-gset RESET: the seal / producer-registry handshake
- * (src/shm_gset.nim `reset` vs `attachSetT`), design spec §4.5(a), HM-2.
+ * (src/shm_gset.nim `reset` vs `attachSetT`), verification obligation (a).
  *
  * This is the ONLY sequentially-consistent pair in the library, and it is a
  * STORE-BUFFER (Dekker) shape rather than a message-passing one:
@@ -13,7 +13,7 @@ C reset-seal-vs-register
  * concludes the chain is quiescent while the producer concludes it attached
  * cleanly. That producer then inserts under the generation reset is about to
  * publish, and the finished action's bytes land in the next action's dependency
- * set — the cross-attribution the whole milestone exists to prevent.
+ * set — the cross-attribution reset's quiescence check exists to prevent.
  *
  * SB is NOT forbidden by release/acquire, and it is NOT forbidden by x86-TSO
  * either: the store buffer lets both stores sit unflushed while both loads read

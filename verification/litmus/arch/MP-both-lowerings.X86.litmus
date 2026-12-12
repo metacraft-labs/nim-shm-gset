@@ -9,11 +9,11 @@ X86 shm-gset-MP-both-lowerings
  * and x86-TSO forbids the bad outcome for both, because TSO reorders neither
  * store->store nor load->load.
  *
- * That is exactly the trap §4.5 warns about: on x86 a missing acquire/release
- * is INVISIBLE. There is no separate x86 control file because there is no
- * separate x86 program to write; the control is MP-relaxed.AArch64.litmus and
- * MP-relaxed.RISCV.litmus, where the same C source becomes a program whose bad
- * outcome IS reachable.
+ * That is exactly the trap the ARM64 requirement (top-level README) warns
+ * about: on x86 a missing acquire/release is INVISIBLE. There is no separate
+ * x86 control file because there is no separate x86 program to write; the
+ * control is MP-relaxed.AArch64.litmus and MP-relaxed.RISCV.litmus, where the
+ * same C source becomes a program whose bad outcome IS reachable.
  *
  * EXPECTED: "Never" -> Forbidden on x86tso.cat.
  *)

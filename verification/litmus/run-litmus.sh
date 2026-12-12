@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run every nim-shm-gset litmus test under herd7 and CHECK each result against
-# the expectation the test file declares (design spec §4.5(a)).
+# the expectation the test file declares (verification obligation (a)).
 #
 # herd7 comes from THIS repo's pinned flake (see ../../flake.nix), not from the
 # mutable system flake registry:

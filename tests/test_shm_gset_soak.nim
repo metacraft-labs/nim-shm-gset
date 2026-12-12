@@ -1,14 +1,15 @@
 ## Bounded high-contention many-process soak + ground-truth oracle
-## (design spec §4.5(f)). Forces TINY shards so growth-by-sharding runs constantly
-## across many producer processes for a bounded, parameterizable duration, then
-## asserts `snapshot == union(intended)` (zero loss, zero phantom) and
+## (verification obligation (f), README "Verification obligations"). Forces TINY
+## shards so growth-by-sharding runs constantly across many producer processes
+## for a bounded, parameterizable duration, then asserts
+## `snapshot == union(intended)` (zero loss, zero phantom) and
 ## `growthFailures == 0`.
 ##
 ## Duration via `SHM_GSET_SOAK_SECONDS` (default 2.0s, kept short so `just test`
 ## stays fast). The MULTI-HOUR soak and `rr`-chaos mode on x86 AND ARM64 are a
-## CI / M2-part-2 concern (see the milestone status).
+## CI concern (see the ARM64 status in verification/README.md).
 ##
-## PHASE 2 — `recycle_soak` (HM-3). The same harness driven through the HOST-SIDE
+## PHASE 2 — `recycle_soak`. The same harness driven through the HOST-SIDE
 ## RECYCLING POOL (`shm_gset/pool`): many successive recycles of ONE chain, each
 ## round with an input set disjoint from every other round's, and the oracle is
 ## that each generation's union equals EXACTLY its intended set — not a superset
@@ -81,7 +82,8 @@ when isMainModule:
     perProc = 1200        ## distinct per producer
   let dir = getTempDir() / ("shmgset-soak-" & $ownPid())
   removeDir(dir); createDir(dir)
-  # Tiny shards ⇒ maximal sharding / constant concurrent growth (§4.5(d)).
+  # Tiny shards ⇒ maximal sharding / constant concurrent growth, as
+  # verification obligation (d) asks.
   var host = createSet(dir, "io-mon", "edge", shard0Cap = 16, shard0ArenaCap = 512)
   doAssert host.available
   let path0 = host.path0
@@ -113,7 +115,7 @@ when isMainModule:
     " claimedSlots(UB)=", cs, " growthFailures=0"
 
   # -------------------------------------------------------------------------
-  # PHASE 2 — recycle_soak (HM-3): N successive recycles through the POOL, with
+  # PHASE 2 — recycle_soak: N successive recycles through the POOL, with
   # DISJOINT input sets, oracle = exact union per generation.
   # -------------------------------------------------------------------------
   let rounds = try: parseInt(getEnv("SHM_GSET_RECYCLE_ROUNDS", "20"))
