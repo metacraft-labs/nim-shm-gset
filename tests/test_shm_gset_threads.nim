@@ -1,4 +1,5 @@
-## Single-process THREAD harness for `nim-shm-gset` (design spec §4.5(g)).
+## Single-process THREAD harness for `nim-shm-gset` (verification obligation
+## (g), README "Verification obligations").
 ##
 ## Many threads insert DISJOINT distinct sets concurrently into the same shard
 ## chain (each thread its own mmap view; the shared state is the file-backed

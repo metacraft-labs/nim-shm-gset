@@ -1,19 +1,19 @@
-## HOST-SIDE RECYCLING POOL (HM-3) — hand an already-grown chain to the next
+## HOST-SIDE RECYCLING POOL — hand an already-grown chain to the next
 ## action instead of calling `createSet`.
 ##
-## `reset` (HM-2) makes recycling POSSIBLE; this makes it HAPPEN. A long-lived
-## host — the build engine once it hosts the monitor in-process — asks the pool
-## for a chain per action and gives it back when the action ends. The first
-## action pays to grow the shards; every later action inherits that capacity, so
+## `reset` makes recycling POSSIBLE; this makes it HAPPEN. A long-lived host —
+## the build engine once it hosts the monitor in-process — asks the pool for a
+## chain per action and gives it back when the action ends. The first action
+## pays to grow the shards; every later action inherits that capacity, so
 ## grow-only becomes an amortisation rather than a per-action cost.
 ##
 ## ===========================================================================
 ## THE POOL OWNS RESET, AND THAT IS STRUCTURAL
 ## ===========================================================================
 ##
-## The milestone's requirement is that *a caller must not be able to acquire a
-## chain that was not reset*, and that this be a property of the shapes rather
-## than of a comment. Four things make it one:
+## The design requirement is that *a caller must not be able to acquire a chain
+## that was not reset*, and that this be a property of the shapes rather than of
+## a comment. Four things make it one:
 ##
 ## 1. `SetLease` has NO public constructor. Its fields are private to this
 ##    module, so `SetLease(host: ...)` does not compile outside it, and the only
@@ -49,7 +49,7 @@
 ## WHO OWNS A POOLED CHAIN (the reaper hazard, decided rather than inherited)
 ## ===========================================================================
 ##
-## HM-2 recorded a hazard for whoever built this: `reset` re-points
+## The reset work recorded a hazard for whoever built this: `reset` re-points
 ## `ShOffConsumerPid` / `ShOffConsumerBoot` at the CALLING process, so a pool
 ## that resets from a different process than the one keeping the chain mapped
 ## "hands the reaper an owner pid that may exit first".
@@ -136,7 +136,7 @@
 ##
 ## | status                  | policy | why |
 ## |---|---|---|
-## | `rsBusyProducers`       | RETRY, bounded, then retire | transient: it clears when those processes exit, and a dead producer's registry entry is reclaimed by the scan itself. But it is not GUARANTEED to clear — the §4.1 shape is a detached descendant that outlives its root and never exits — so an unbounded retry would wedge the pool on one chain. The refusal count is carried on the idle entry ACROSS acquires, so the retries are spread over real time rather than spun in a microsecond. |
+## | `rsBusyProducers`       | RETRY, bounded, then retire | transient: it clears when those processes exit, and a dead producer's registry entry is reclaimed by the scan itself. But it is not GUARANTEED to clear — the orphaned-descendant shape (README "Design background") is a detached descendant that outlives its root and never exits — so an unbounded retry would wedge the pool on one chain. The refusal count is carried on the idle entry ACROSS acquires, so the retries are spread over real time rather than spun in a microsecond. |
 ## | `rsProducersUntracked`  | RETIRE | the chain never learned those pids, so if one died without detaching the count never falls again. It CAN clear (if they all detach cleanly), so retiring costs at most one chain's capacity — against a chain that quietly stops recycling forever. |
 ## | `rsGenerationExhausted` | RETIRE | permanent by construction. |
 ## | `rsUnavailable`         | RETIRE | the chain is not usable any more. |
@@ -225,7 +225,7 @@ type
 
   PoolStats* = object
     ## Observable pool behaviour. `createdChains` versus `recycledAcquires` is
-    ## the metric the whole milestone exists to move: after warmup every acquire
+    ## the metric the whole pool exists to move: after warmup every acquire
     ## should be a recycle and `createdChains` should stop rising.
     acquires*: int            ## leases handed out
     createdChains*: int       ## acquires that had to CREATE a chain

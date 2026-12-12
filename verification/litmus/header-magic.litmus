@@ -1,7 +1,7 @@
 C header-magic
 (*
  * nim-shm-gset shard-header publish (src/shm_gset.nim `initShardHeader` ->
- * `headerValid`/`mapShardFromFd`), design spec §4.5(a).
+ * `headerValid`/`mapShardFromFd`), verification obligation (a).
  *
  * initShardHeader writes every header field (capacity, slotsOff, arenaOff, ...)
  * with relaxed/plain stores, then publishes the magic word LAST with a release

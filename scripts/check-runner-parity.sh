@@ -3,15 +3,16 @@
 #
 # WHY THIS EXISTS. This repo has TWO test runners over ONE suite — the `test`
 # recipe in the Justfile and the `test` task in shm_gset.nimble — and the rule
-# both files state in their own comments is that a required milestone test must
-# not be reachable from one runner only. Nothing enforced it, and for months it
-# was false: `tests/test_shm_gset_{transport,lf5,concurrency,threads}.nim` — 16
-# cases, among them the whole §4.5 SIGKILL fault-injection battery and the LF-1
-# / LF-2 lossless-capture gates — were compiled by the Justfile and by nothing
-# else. `just test` reported 101 [OK] and `nimble test` 85, and the difference
-# was invisible because nimble was not even installed, so the nimble task had
-# only ever been REVIEWED BY READING. It was discovered, not caught. This script
-# makes the next occurrence a hard failure at the first line of both runners.
+# both files state in their own comments is that a required test must not be
+# reachable from one runner only. Nothing enforced it, and for months it was
+# false: `tests/test_shm_gset_{transport,lf5,concurrency,threads}.nim` — 16
+# cases, among them the whole SIGKILL fault-injection battery of verification
+# obligation (d) and the LF-1 / LF-2 lossless-capture gates — were compiled by
+# the Justfile and by nothing else. `just test` reported 101 [OK] and
+# `nimble test` 85, and the difference was invisible because nimble was not
+# even installed, so the nimble task had only ever been REVIEWED BY READING. It
+# was discovered, not caught. This script makes the next occurrence a hard
+# failure at the first line of both runners.
 #
 # WHAT IT CHECKS, all of them as errors:
 #   1. Same FILE SET. Every `tests/**/*.nim` compiled by one runner is compiled

@@ -1,4 +1,4 @@
-## RESET / RECYCLING suite (HM-2) — the generation-stamped, quiescence-checked
+## RESET / RECYCLING suite — the generation-stamped, quiescence-checked
 ## `reset` that turns a grown chain into a fresh empty set.
 ##
 ## NOTHING HERE IS MOCKED. Every case runs against real shard files in a real
@@ -22,10 +22,10 @@
 ##      dependency set, the cardinal sin the whole library exists to prevent.
 ##   2. `reset_refuses_with_a_live_producer` — a producer between its arena
 ##      reserve and its slot publish when the generation flips would land bytes
-##      in the recycled set. The §4.1 incident was a detached descendant that
-##      outlived its root and kept producing, so that exact shape is one of the
-##      cases here. The test asserts the refusal FIRES, not that the
-##      precondition is documented.
+##      in the recycled set. The orphaned-descendant incident (README "Design
+##      background") was a detached descendant that outlived its root and
+##      kept producing, so that exact shape is one of the cases here. The test
+##      asserts the refusal FIRES, not that the precondition is documented.
 ##   3. `reset_rearms_consumer_liveness` — `markConsumerGone` used to be
 ##      terminal. A recycled chain whose token is still "gone" makes every
 ##      producer of the NEXT action fast-fail with `emConsumerGone` — monitored
@@ -162,9 +162,10 @@ proc neverDetachingProducer(args: seq[string]) =
   while true: os.sleep(60_000)           # never detaches
 
 proc detachedDescendant(args: seq[string]) =
-  ## The GRANDCHILD of the §4.1 shape: a producer that outlives the process that
-  ## started it. It attaches, emits, announces its pid, and holds the attach open
-  ## until told to go.
+  ## The GRANDCHILD of the orphaned-descendant shape (README "Design
+  ## background"): a producer that outlives the process that started it. It
+  ## attaches, emits, announces its pid, and holds the attach open until told to
+  ## go.
   let
     path0 = args[0]
     pidFile = args[1]
@@ -180,9 +181,10 @@ proc detachedDescendant(args: seq[string]) =
   exitChild(0)
 
 proc detachedRoot(args: seq[string]) =
-  ## The INTERMEDIATE of the §4.1 shape: start the real producer and exit
-  ## immediately, so that producer outlives its root and no lifecycle signal the
-  ## original process can observe says it is still there. The registry does.
+  ## The INTERMEDIATE of the orphaned-descendant shape: start the real producer
+  ## and exit immediately, so that producer outlives its root and no lifecycle
+  ## signal the original process can observe says it is still there. The
+  ## registry does.
   ##
   ## On POSIX it also leaves this process's session first, so the grandchild is
   ## reparented away entirely rather than merely orphaned. Windows has no
@@ -640,11 +642,11 @@ suite "reset REFUSES unless the chain is quiescent":
     host.detach()
 
   test "reset_refuses_for_a_detached_descendant_that_outlived_its_root":
-    # The §4.1 shape, and the reason the chain carries its own producer registry
-    # instead of trusting "the monitored tree exited": a producer that outlives
-    # the process that started it. The intermediate exits immediately, so no
-    # lifecycle signal THIS process can observe says the producer is still
-    # there. The registry does.
+    # The orphaned-descendant shape (README "Design background"), and the reason
+    # the chain carries its own producer registry instead of trusting "the
+    # monitored tree exited": a producer that outlives the process that started
+    # it. The intermediate exits immediately, so no lifecycle signal THIS
+    # process can observe says the producer is still there. The registry does.
     #
     # This used to be the second half of the case above. It is a test in its own
     # right because it asserts a different thing — a detached DESCENDANT, not an
@@ -823,8 +825,8 @@ suite "reset REFUSES unless the chain is quiescent":
     # without detaching), which makes it a different situation from a merely
     # busy chain: a pool must retire the chain rather than retry it. Reporting
     # both as `rsBusyProducers` would hide a chain that silently stopped
-    # recycling forever — the exact class of invisible degradation this
-    # milestone is cleaning up.
+    # recycling forever — the exact class of invisible degradation the
+    # quiescence check exists to remove.
     let dir = freshDir("overflow")
     defer: removeDir(dir)
     var host = createSet(dir, "io-mon", "run-1", shard0Cap = 32,
@@ -1011,8 +1013,8 @@ suite "reset is constant time":
     check big.snapshot().len == 0
     check big.shardCount() == shards
 
-    # CORROBORATING measurement (the milestone's "measured against a chain grown
-    # to several shards vs a fresh one"). The bound is deliberately loose — the
+    # CORROBORATING measurement (the design's "measured against a chain grown to
+    # several shards vs a fresh one"). The bound is deliberately loose — the
     # structural assertions above carry the teeth; this only has to catch an
     # implementation whose cost tracks capacity, which for this workload is a
     # ~700 KiB memset per reset against a fixed handful of stores.

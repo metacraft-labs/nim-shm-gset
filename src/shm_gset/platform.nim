@@ -12,9 +12,9 @@
 ## ============================================================================
 ##
 ## The durability contract is "PERSISTS == THE FILE EXISTS", decoupled from the
-## mapping count (design spec §4.3.2). On POSIX that is free: `unlink` drops the
-## name while every existing mapping stays live and coherent, and `rename` is
-## atomic.
+## mapping count (README "Cross-OS lifetime"). On POSIX that is free: `unlink`
+## drops the name while every existing mapping stays live and coherent, and
+## `rename` is atomic.
 ##
 ## Win32 is widely believed to forbid this — "you cannot delete or rename over a
 ## file while a view of it is mapped". That is TRUE ONLY IF SOME OPENER WITHHELD

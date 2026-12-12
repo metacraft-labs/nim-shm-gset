@@ -1,7 +1,7 @@
 C slot-publish
 (*
  * nim-shm-gset slot-claim publish (src/shm_gset.nim `insertIntoShard` ->
- * reader/`entryMatches`), design spec io-mon-Lossless-Event-Capture §4.5(a).
+ * reader/`entryMatches`), verification obligation (a).
  *
  * The SHIPPED release->acquire pair:
  *   producer: writes the arena record bytes (relaxed stores), then publishes

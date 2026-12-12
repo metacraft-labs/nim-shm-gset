@@ -1,7 +1,8 @@
 ## Compiles the set WITH the deterministic schedule hooks enabled
 ## (`-d:shmGSetScheduleHooks`) and proves (a) the seams fire at the documented
 ## points and (b) installing a hook does not change the observable result — the
-## scaffolding M2's adversarial-interleaving tests build on (M1 exit criteria).
+## scaffolding the adversarial-interleaving tests of verification obligation
+## (c) build on.
 
 import std/[os, sets, strutils, tables, unittest]
 import shm_gset

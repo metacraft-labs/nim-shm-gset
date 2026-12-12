@@ -1,11 +1,12 @@
-## M1 transport head-to-head benchmark (io-mon-Lossless-Event-Capture).
+## Lossless transport head-to-head benchmark (README "The transport interface").
 ##
 ## Drives BOTH lossless shared-memory transports under the SAME synthetic
 ## max-contention probe-storm workload through a common producer/consumer shape,
-## and prints the decision numbers:
+## and prints the numbers that decide between them. The letters C and A are
+## this benchmark's own labels for the two transports:
 ##
-##   * Candidate C — `nim-shm-gset` (sharded grow-only set, dedup at source).
-##   * Candidate A — `nim-shm-queue` ring with the `opBlockProducer` policy
+##   * Transport C — `nim-shm-gset` (sharded grow-only set, dedup at source).
+##   * Transport A — `nim-shm-queue` ring with the `opBlockProducer` policy
 ##     (lossless block-on-full ring; consumer drains continuously).
 ##
 ## Workload: `nProc` fork producers, a SHARED universe of `D` distinct deps
@@ -16,8 +17,9 @@
 ## Metrics: throughput (events/s), worst-child p99 producer latency, parent
 ## (consumer) CPU, shared-memory footprint + peak RSS, shard-append count and
 ## distinct-vs-events ratio (set), and the ground-truth oracle (final ==
-## union(intended): ZERO loss, ZERO phantom). A final scenario demonstrates LF-4
-## (no hang when the consumer is killed) for both models.
+## union(intended): ZERO loss, ZERO phantom — LF-1). A final scenario
+## demonstrates LF-4 (no hang when the consumer is killed) for both models. The
+## LF-n labels are defined in README.md, "Requirement labels".
 ##
 ## Build:
 ##   nim c -r --threads:on -d:release --path:src \
@@ -105,7 +107,7 @@ proc cpuSecondsSelf(): float =
   float(ru.ru_utime.tv_sec) + float(ru.ru_utime.tv_usec) / 1e6 +
     float(ru.ru_stime.tv_sec) + float(ru.ru_stime.tv_usec) / 1e6
 
-# --- Candidate C: nim-shm-gset ---------------------------------------------
+# --- Transport C: nim-shm-gset ---------------------------------------------
 
 proc runSet(dir, tag, label: string; shard0Cap, shard0ArenaCap: int): BenchResult =
   result.name = label
@@ -156,7 +158,7 @@ proc runSet(dir, tag, label: string; shard0Cap, shard0ArenaCap: int): BenchResul
   result.peakRssKb = readPeakRssKb()
   s.detach()
 
-# --- Candidate A: nim-shm-queue ring, opBlockProducer ---------------------
+# --- Transport A: nim-shm-queue ring, opBlockProducer ---------------------
 
 proc runRing(dir: string): BenchResult =
   result.name = "A: nim-shm-queue ring (opBlockProducer)"
@@ -220,8 +222,8 @@ proc runRing(dir: string): BenchResult =
 # --- LF-4: no hang when the consumer is killed ----------------------------
 
 proc lf4SetDemo(dir: string): string =
-  ## Candidate C: producers NEVER block (idempotent inserts, no backpressure), so
-  ## a killed consumer cannot hang a producer. Kill the consumer mid-run; the
+  ## Transport C: producers NEVER block (idempotent inserts, no backpressure),
+  ## so a killed consumer cannot hang a producer. Kill the consumer mid-run; the
   ## producer keeps inserting and finishes; its data persists in the file.
   var s = createSet(dir, "bench", "lf4set", shard0Cap = 256, shard0ArenaCap = 32 * 1024)
   doAssert s.available
@@ -256,7 +258,7 @@ proc lf4SetDemo(dir: string): string =
     "inserts never block)"
 
 proc lf4RingDemo(dir: string): string =
-  ## Candidate A: producers BLOCK on a full ring; a killed consumer must yield
+  ## Transport A: producers BLOCK on a full ring; a killed consumer must yield
   ## prConsumerGone (bounded), never an unbounded hang.
   let path = dir / "lf4-ring.seg"
   var r = createBlockingRing(path, 8, 32, ring.bootId())
@@ -307,14 +309,14 @@ proc row(r: BenchResult) =
 when isMainModule:
   let dir = getTempDir() / ("shmgset-bench-" & $getpid())
   removeDir(dir); createDir(dir)
-  echo "io-mon Lossless Event Capture — M1 transport benchmark"
+  echo "lossless transport benchmark — nim-shm-gset vs nim-shm-queue ring"
   echo &"workload: {nProc} producers x {D} distinct x {rounds} rounds = " &
     &"{totalEvents} events, dedup ratio {totalEvents div D}x"
   echo ""
-  # Candidate C, growing by sharding (small shard0 -> several shard-appends).
+  # Transport C, growing by sharding (small shard0 -> several shard-appends).
   let setRes = runSet(dir, "sharded", "C: nim-shm-gset (sharded G-Set)",
     shard0Cap = 1024, shard0ArenaCap = 128 * 1024)
-  # Candidate C size-once baseline: shard0 pre-sized past the distinct count so
+  # Transport C size-once baseline: shard0 pre-sized past the distinct count so
   # it NEVER shards — isolates the per-insert cost from the sharding overhead.
   let setOnce = runSet(dir, "sizeonce",
     "C': nim-shm-gset (size-once, no growth)",

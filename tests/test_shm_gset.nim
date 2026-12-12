@@ -1,4 +1,4 @@
-## Functional + concurrency suite for `nim-shm-gset` (Candidate C).
+## Functional + concurrency suite for `nim-shm-gset`.
 ##
 ## Covers: idempotent membership, dedup-at-source, growth by SHARDING (never
 ## drop), the single-threaded union/merge, position-independence ACROSS PROCESS
@@ -341,7 +341,7 @@ suite "a shard a reader cannot map (SIGNALLED, never silent)":
 
 # --- position-independence (offsets only, no absolute pointers) -------------
 
-suite "position-independence (design spec §4.5(b))":
+suite "position-independence (verification obligation (b))":
   test "a second independent mapping at a DIFFERENT base sees the same set":
     let dir = freshDir("posindep")
     defer: removeDir(dir)
@@ -439,12 +439,13 @@ suite "reaper (cross-restart GC)":
     live.detach()
 
   test "a wrong-bootid run is reaped even though its owner pid is live":
-    # Isolates the OTHER staleness axis (§4.3.4): a shard chain that survived a
-    # REBOOT ⇒ its recorded boot-id != the current boot-id ⇒ pids are meaningless
-    # across the reboot ⇒ reap it, EVEN IF a live process happens to hold the
-    # recorded pid on the current boot. We forge a shard0 whose owner pid is THIS
-    # (alive) process but whose boot-id is deliberately not the current one, so
-    # only the boot-id mismatch — not pid-death — can make it stale.
+    # Isolates the OTHER staleness axis (README "The reaper"): a shard chain
+    # that survived a REBOOT ⇒ its recorded boot-id != the current boot-id ⇒
+    # pids are meaningless across the reboot ⇒ reap it, EVEN IF a live process
+    # happens to hold the recorded pid on the current boot. We forge a shard0
+    # whose owner pid is THIS (alive) process but whose boot-id is deliberately
+    # not the current one, so only the boot-id mismatch — not pid-death — can
+    # make it stale.
     let dir = freshDir("reapboot")
     defer: removeDir(dir)
     let wrongBoot = bootId() + 1          # any value != the current boot-id

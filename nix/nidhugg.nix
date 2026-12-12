@@ -1,13 +1,13 @@
 # Nidhugg — stateless model checker for C/pthreads programs, working on LLVM IR.
 #
-# NOT in nixpkgs (checked against this flake's pin). The design spec §4.5(a)
-# names GenMC / CDSChecker / Nidhugg as alternatives; Nidhugg is packaged here
-# as the SECOND, independent implementation, because a single model checker
-# agreeing with itself is not corroboration.
+# NOT in nixpkgs (checked against this flake's pin). Verification obligation
+# (a) (README "Verification obligations") names GenMC / CDSChecker / Nidhugg;
+# Nidhugg is packaged here as the SECOND, independent implementation, because a
+# single model checker agreeing with itself is not corroboration.
 #
 # LLVM VERSION, and why it is NOT the same one GenMC uses. Nidhugg's value here
 # is its ARM memory model: it can run the real C11 core under ARMv8 semantics,
-# which is the §4.5 ARM64 arm that qemu-user cannot deliver. But:
+# which is the ARM64 requirement that qemu-user cannot deliver. But:
 #
 #     Error: Memory model ARM is not supported for LLVM >= 16;
 #            consider configuring Nidhugg with an earlier LLVM

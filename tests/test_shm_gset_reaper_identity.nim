@@ -2,19 +2,20 @@
 ##
 ## Nothing here is mocked. Every case runs against real shard files in a real
 ## directory, created by the real `createSet`/`attachSet` (or, for the migration
-## case, written out in the real pre-HM-1 on-disk layout — bytes, not a stub),
+## case, written out in the real revision-1 on-disk layout — bytes, not a stub),
 ## with real `fork`ed processes providing the dead owners the staleness rule
 ## needs. No mock is used and none was needed, so this file carries no mock
 ## justification under the workspace policy.
 ##
 ## WHY THIS EXISTS. Shards used to be named `{appId}~{runId}.{boot}.{pid}.shardN`
 ## and the reaper recovered the run identity by splitting the stem. A chain that
-## is RECYCLED (the reset/pool milestones) keeps its files, so a name-borne runId
-## would go stale the moment the chain was handed to the next action — the shards
-## would misreport which run produced them. The name now carries only what the
-## reaper needs to SCOPE (`appId`) and to judge STALENESS (boot, owner pid), plus
-## an opaque `chainSeq` uniquifier that carries no identity at all; `runId` moved
-## into shard0's header where a future `reset` can rewrite it in place.
+## is RECYCLED (by `reset` or the pool) keeps its files, so a name-borne runId
+## would go stale the moment the chain was handed to the next action — the
+## shards would misreport which run produced them. The name now carries only
+## what the reaper needs to SCOPE (`appId`) and to judge STALENESS (boot, owner
+## pid), plus an opaque `chainSeq` uniquifier that carries no identity at all;
+## `runId` moved into shard0's header where a future `reset` can rewrite it in
+## place.
 ##
 ## The four properties:
 ##
@@ -274,13 +275,13 @@ suite "staleness still fires on both axes":
     live.detach()
 
 # ---------------------------------------------------------------------------
-# 4. migration from the pre-HM-1 naming + header layout
+# 4. migration from the revision-1 naming + header layout
 # ---------------------------------------------------------------------------
 
 proc writeLegacyShard(path: string; shardId: int; boot, ownerPid,
     chainCount: uint64) =
-  ## Write a shard file in the REAL pre-HM-1 on-disk layout: magic revision 1, a
-  ## 128-byte header, slots at offset 128, and NO runId field (the runId lived
+  ## Write a shard file in the REAL revision-1 on-disk layout: magic revision 1,
+  ## a 128-byte header, slots at offset 128, and NO runId field (the runId lived
   ## in the file name). The offsets are spelled out as literals rather than
   ## taken from the `ShOff*` constants precisely because those constants have
   ## moved — this must keep describing the old layout however the current one
@@ -318,12 +319,12 @@ proc writeLegacyShard(path: string; shardId: int; boot, ownerPid,
   writeFile(path, buf)
 
 proc legacyPrefix(dir, appId, runId: string; boot, ownerPid: uint64): string =
-  ## The pre-HM-1 anchor stem, spelled out literally:
+  ## The revision-1 anchor stem, spelled out literally:
   ## `{appId}~{runId}.{boot}.{pid}`. `shardBasePrefix` no longer produces this
   ## shape, which is the whole point of the migration case.
   dir / (appId & $AppIdSep & runId & "." & $boot & "." & $ownerPid)
 
-suite "migration from the pre-HM-1 naming":
+suite "migration from the revision-1 naming":
 
   test "legacy_named_chain_is_reaped_never_leaked":
     # A shard set written by the OLD naming AND the old header layout. It can no

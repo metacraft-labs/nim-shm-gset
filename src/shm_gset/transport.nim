@@ -1,9 +1,10 @@
-## Common producer/consumer interface (io-mon-Lossless-Event-Capture §5).
+## Common producer/consumer interface (README "The transport interface").
 ##
 ## A transport-AGNOSTIC surface both lossless shared-memory models sit behind, so
 ## the transport is a swappable config/compile choice and never a rewrite. This
-## file provides the **SET** implementation (Candidate C, the M1 winner); a ring
-## implementation exposes the same shape from `nim-shm-queue`.
+## file provides the **SET** implementation (the transport a head-to-head
+## benchmark against the ring selected, see `benchmarks/bench_transports.nim`);
+## a ring implementation exposes the same shape from `nim-shm-queue`.
 ##
 ## The interface owns the *lifecycle* so a well-formed parent cannot end up with a
 ## producer and no consumer (closing the LF-2 gap where a hand-rolled host forgets
@@ -24,7 +25,7 @@ export shm_gset.ShmGSetLayoutRevision, shm_gset.shardLayoutRevision
 
 type
   EmitStatus* = enum
-    ## The producer-side outcome, unified across transports (§5). The SET never
+    ## The producer-side outcome, unified across transports. The SET never
     ## returns a "spilled to file" outcome — it grows instead (LF-5).
     emInserted     ## a NEW element was published into the set
     emExists       ## the element was already present (idempotent no-op)
@@ -134,7 +135,8 @@ proc runId*[K](h: SetHostT[K]): string = h.s.runId
   ## the anchor's name — is what any consumer or reaper attributes evidence to.
 
 iterator items*[K](h: var SetHostT[K]): seq[byte] =
-  ## Single-threaded merged distinct set (the depfile source of truth, §4.3.3).
+  ## Single-threaded merged distinct set (the depfile source of truth; README
+  ## "The single-threaded union reader").
   for e in h.s.items: yield e
 
 proc snapshot*[K](h: var SetHostT[K]): seq[seq[byte]] = h.s.snapshot()
@@ -170,12 +172,12 @@ proc reset*[K](h: var SetHostT[K]; runId: string): ResetStatus =
   ## Recycle this chain into a FRESH empty set, reusing the mapped shards, and
   ## re-stamp it with `runId`. Consumer-only. Requires quiescence.
   ##
-  ## The status is RETURNED rather than the milestone's bare `proc ... )`,
+  ## The status is RETURNED rather than the first design's bare `proc ... )`,
   ## because the operation's defining property is that it can REFUSE: with a
   ## live attached producer it returns `rsBusyProducers` and changes nothing.
   ## A refusal a caller cannot see is a precondition nobody enforces, which is
-  ## the failure mode this milestone exists to close, so the result is not
-  ## `discardable` either.
+  ## the failure mode the quiescence check exists to close, so the result is
+  ## not `discardable` either.
   h.s.reset(runId)
 
 when shmGSetSupported and defined(shmGSetScheduleHooks):

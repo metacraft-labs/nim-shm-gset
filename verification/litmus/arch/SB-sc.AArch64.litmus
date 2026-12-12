@@ -8,7 +8,7 @@ AArch64 shm-gset-SB-sc-shipped
  *   attach: store the registry entry, THEN load the seal.
  *
  * The outcome to forbid is the one where NEITHER side sees the other, which is
- * the cross-attribution the whole HM-2 milestone exists to prevent.
+ * the cross-attribution reset's quiescence check exists to prevent.
  *
  * LOWERING. `memory_order_seq_cst` store -> STLR, seq_cst load -> LDAR. ARMv8's
  * STLR/LDAR are RCsc, and STLR->LDAR to different addresses may not be

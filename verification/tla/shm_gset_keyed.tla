@@ -6,6 +6,9 @@
 (* TOMBSTONE — the discipline a build engine's per-edge action-cache index   *)
 (* needs.                                                                   *)
 (*                                                                          *)
+(* "index rule N" below refers to the numbered rules of the action-cache     *)
+(* index discipline in the header of `tests/ac_index_model.nim`.             *)
+(*                                                                          *)
 (* `shm_gset.tla` models the identity discipline: key = element, membership  *)
 (* only. Everything it proves still holds and is still checked there. THIS   *)
 (* module adds the properties that discipline cannot express:                *)
@@ -114,7 +117,7 @@ MaxOfSet(S)  == CHOOSE x \in S : \A y \in S : y <= x
                              : s \in LiveShards }
     ElemsOfKey(k) == { e \in AllPublished : e.key = k }
 
-    \* --- liveness (spec §6.5), by the two routes ---------------------------
+    \* --- liveness (index rule 4), by the two routes ------------------------
     GensOf(S, k, i, t) == { e.gen : e \in { x \in S : x.key = k /\ x.id = i
                                                       /\ x.tomb = t } }
     LiveIn(S, k, i) ==
@@ -124,8 +127,8 @@ MaxOfSet(S)  == CHOOSE x \in S : \A y \in S : y <= x
     LiveRun(k, i) == LiveIn(RunOfKey(k), k, i)
     LiveAll(k, i) == LiveIn(ElemsOfKey(k), k, i)
 
-    \* The generation to stamp on a resurrecting record (spec §6.4): one past the
-    \* newest superseding tombstone, else the counter's current value.
+    \* The generation to stamp on a resurrecting record (index rule 3): one past
+    \* the newest superseding tombstone, else the counter's current value.
     TombFloor(k, i) ==
         IF GensOf(RunOfKey(k), k, i, TRUE) = {} THEN 0
         ELSE MaxOfSet(GensOf(RunOfKey(k), k, i, TRUE)) + 1
@@ -142,8 +145,8 @@ MaxOfSet(S)  == CHOOSE x \in S : \A y \in S : y <= x
   }
 
   \* ---------------------------------------------------------------------
-  \* PRODUCERS: put (spec §6.4) and evict (spec §6.5). Both are INSERTS; the
-  \* structure has no other write path.
+  \* PRODUCERS: put (index rule 3) and evict (index rule 4). Both are INSERTS;
+  \* the structure has no other write path.
   \* ---------------------------------------------------------------------
   fair process (prod \in Producers)
     variables wi = 1, ky = 0, idt = 0, elem = Empty, gnew = 0,
@@ -156,7 +159,7 @@ MaxOfSet(S)  == CHOOSE x \in S : \A y \in S : y <= x
      PDecide:
       if (Work[self][wi].op = "put") {
         if (LiveRun(ky, idt)) {
-          \* Already live: return `exists`. NOTHING IS WRITTEN (spec §6.4.1).
+          \* Already live: return `exists`. NOTHING IS WRITTEN (index rule 3).
           lastOp[ky][idt] := "put";
           wi := wi + 1;
           goto PLoop;
@@ -252,8 +255,8 @@ MaxOfSet(S)  == CHOOSE x \in S : \A y \in S : y <= x
   }
 
   \* ---------------------------------------------------------------------
-  \* FLATTENER (spec §6.7): copy every element of an older shard FORWARD, THEN
-  \* mark it drained, THEN unlink it. The ordering is the entire safety
+  \* FLATTENER (index rule 5): copy every element of an older shard FORWARD,
+  \* THEN mark it drained, THEN unlink it. The ordering is the entire safety
   \* argument, and the invariants below are what make it checkable.
   \* ---------------------------------------------------------------------
   fair process (flat = 98)
@@ -807,8 +810,8 @@ EnumerationDecidesLikeUnion ==
 
 \* GenerationInvariant: every stamped generation is dominated by the single
 \* global counter in shard0. This is what makes "newer" a TOTAL order over the
-\* whole chain (spec §6.5 rejects per-shard counters for exactly this reason) and
-\* it is the premise the two properties below rely on.
+\* whole chain (index rule 4 rejects per-shard counters for exactly this reason)
+\* and it is the premise the two properties below rely on.
 GenerationInvariant == \A e \in AllPublished : e.gen <= gcount
 
 \* EvictionEffective / PutEffective: the protocol actually decides. After an
@@ -817,10 +820,10 @@ GenerationInvariant == \A e \in AllPublished : e.gen <= gcount
 \* which shard each landed in, and of what other keys did in the same probe run.
 \*
 \* These hold when operations on a given (key, id) are serialised, which the
-\* configurations enforce by giving each pair to exactly one producer. (The spec
-\* explicitly ACCEPTS the racing case — "if they race with different generations,
-\* both elements exist and the newer one wins" — so asserting them under
-\* concurrent writers to one key would contradict the spec, not the code.)
+\* configurations enforce by giving each pair to exactly one producer. (Index
+\* rule 3 explicitly ACCEPTS the racing case — two inserts that race with
+\* different generations both land, and the newer one wins — so asserting them
+\* under concurrent writers to one key would contradict the rule, not the code.)
 EvictionEffective ==
     \A k \in Keys : \A i \in Ids : (lastOp[k][i] = "evict") => ~LiveRun(k, i)
 PutEffective ==

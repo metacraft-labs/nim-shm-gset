@@ -8,11 +8,12 @@
 ## list instead of each being described in its own terms.
 ##
 ## The sharp one is the durability contract, "PERSISTS == THE FILE EXISTS",
-## decoupled from the mapping count (design spec §4.3.2). On POSIX it is free.
-## Win32 is widely believed to forbid it outright — "you cannot delete or rename
-## over a file while a view of it is mapped" — and that belief is why the port
-## was expected to need a weaker guarantee. It is wrong: the restriction belongs
-## to the SHARE MODE, not to the mapping, and `FILE_SHARE_DELETE` removes it.
+## decoupled from the mapping count (README "Cross-OS lifetime"). On POSIX it
+## is free. Win32 is widely believed to forbid it outright — "you cannot delete
+## or rename over a file while a view of it is mapped" — and that belief is why
+## the port was expected to need a weaker guarantee. It is wrong: the
+## restriction belongs to the SHARE MODE, not to the mapping, and
+## `FILE_SHARE_DELETE` removes it.
 ## `a mapped view stays coherent after the name is unlinked` below is the same
 ## test on both platforms and passes on both, which is what lets the contract be
 ## met identically rather than reinterpreted.
@@ -160,8 +161,8 @@ suite "the mapping contract":
     closeFile(g)
 
   test "two independent views of one file are coherent at different bases":
-    # The primitive-level statement of position independence (design spec
-    # §4.5(b)): the segment may land anywhere, so nothing in it may be an
+    # The primitive-level statement of position independence (verification
+    # obligation (b)): the segment may land anywhere, so nothing in it may be an
     # absolute address.
     let dir = freshDir("twoviews")
     defer: removeDir(dir)
@@ -391,10 +392,10 @@ suite "the boot-identity contract":
 suite "the chosen-base contract":
 
   test "a mapping can be forced to a base the caller picked":
-    # §4.5(b) at the primitive level, and the one place the two platforms differ
-    # in what they will ACCEPT rather than in what they do: POSIX `MAP_FIXED`
-    # needs page alignment, `MapViewOfFileEx` needs the 64 KiB allocation
-    # granularity and rejects a merely page-aligned base outright.
+    # Verification obligation (b) at the primitive level, and the one place the
+    # two platforms differ in what they will ACCEPT rather than in what they do:
+    # POSIX `MAP_FIXED` needs page alignment, `MapViewOfFileEx` needs the 64 KiB
+    # allocation granularity and rejects a merely page-aligned base outright.
     # `shmGSetMapBaseAlignment` is exported so a caller of the test seam can
     # pick a legal address instead of hard-coding a POSIX-legal one.
     check shmGSetMapBaseAlignment > 0

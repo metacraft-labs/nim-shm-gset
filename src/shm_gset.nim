@@ -2,10 +2,14 @@
 ##
 ## Domain-free (like `nim-shm-queue` Layer 1): the element is an opaque byte
 ## blob; io-mon (or any consumer) supplies the encoding. This library knows only
-## bytes. It is the Candidate-C transport of io-mon-Lossless-Event-Capture: a
-## structure that DEDUPLICATES AT THE SOURCE so a probe storm (the same path
-## stat'd thousands of times) collapses to *distinct* elements, making
-## backpressure moot (re-observing an element is one CAS that finds it present).
+## bytes. It is io-mon's lossless dependency-capture transport: a structure that
+## DEDUPLICATES AT THE SOURCE so a probe storm (the same path stat'd thousands
+## of times) collapses to *distinct* elements, making backpressure moot
+## (re-observing an element is one CAS that finds it present).
+##
+## The LF-n requirement labels used throughout (LF-1 loss-freedom, LF-2 fail
+## fast without a consumer, LF-4 no hang against a dead consumer, LF-5 oversize
+## is not loss) are defined in README.md, "Requirement labels".
 ##
 ## MODEL — a state-based (convergent) CRDT: a bounded join-semilattice under
 ## UNION. Insert is idempotent; nothing is ever deleted; merge is set union and
@@ -17,22 +21,24 @@
 ## IMPLEMENTATION — a lock-free open-addressed hash table, **file-backed** (one
 ## file per shard, `mmap(MAP_SHARED)`; "persists" == "the file exists",
 ## decoupled from mapping count, surviving producer death and `exec` — the
-## cross-OS lifetime of design spec §4.3.2). It is **position-independent**: the
-## only things stored in shared memory are OFFSETS (a slot holds the byte offset
-## of its element record within the same shard) and COUNTS (the chain length);
-## there is NO absolute pointer in shared memory, so the segment maps correctly
-## at a different virtual base in every process (design spec §4.5(b)).
+## cross-OS lifetime of README "Cross-OS lifetime"). It is
+## **position-independent**: the only things stored in shared memory are OFFSETS
+## (a slot holds the byte offset of its element record within the same shard)
+## and COUNTS (the chain length); there is NO absolute pointer in shared memory,
+## so the segment maps correctly at a different virtual base in every process
+## (verification obligation (b), README "Verification obligations").
 ##
-## GROWTH BY SHARDING, not migration (design spec §4.3.1): when the newest shard
-## crosses a load threshold, a producer atomically links a NEW, larger shard file
-## onto the chain and inserts continue there. Producers that have not noticed
-## keep writing older shards — harmless, because there is no migration to race
-## and the single-threaded reader unions ALL shards (design spec §4.3.3). The
-## chain/control block lives in the FIRST shard (`shard0`, the well-known name),
-## which is never migrated (only appended past). Publish-before-write: a new
-## shard file is fully initialised and linked under its final name BEFORE the
-## chain-count hint is bumped, so a producer that dies right after linking cannot
-## strand data the reader can't discover (the reader also directory-scans).
+## GROWTH BY SHARDING, not migration (README "Growth by sharding"): when the
+## newest shard crosses a load threshold, a producer atomically links a NEW,
+## larger shard file onto the chain and inserts continue there. Producers that
+## have not noticed keep writing older shards — harmless, because there is no
+## migration to race and the single-threaded reader unions ALL shards (README
+## "The single-threaded union reader"). The chain/control block lives in the
+## FIRST shard (`shard0`, the well-known name), which is never migrated (only
+## appended past). Publish-before-write: a new shard file is fully initialised
+## and linked under its final name BEFORE the chain-count hint is bumped, so a
+## producer that dies right after linking cannot strand data the reader can't
+## discover (the reader also directory-scans).
 ##
 ## An INTERN ARENA (append-only bump allocator) holds the variable-length element
 ## bytes; a slot references its record by offset. No hot-path heap allocation on
@@ -92,8 +98,9 @@
 ## crash leaves the chain fully-old or fully-new. See `reset` and README.md
 ## ("Reset and recycling").
 ##
-## Deterministic SCHEDULE HOOKS (`shm_gset/hooks`, test-only `-d:shmGSetScheduleHooks`)
-## seam every CAS/publish site so M2 can drive interleavings without a retrofit.
+## Deterministic SCHEDULE HOOKS (`shm_gset/hooks`, test-only
+## `-d:shmGSetScheduleHooks`) seam every CAS/publish site so the verification
+## tier can drive interleavings without a retrofit.
 ##
 ## Portability: Linux, macOS and Windows. Nothing about the ALGORITHM was ever
 ## POSIX-specific — it is offsets, C11 atomics and one shared file mapping, and
@@ -156,7 +163,7 @@ const
   ShmGSetLayoutRevision* = 3'u64
     ## THIS build's header layout revision (the magic's low byte).
     ##
-    ## Revision 3 (HM-2, reset/recycling): every slot entry is GENERATION
+    ## Revision 3 (reset/recycling): every slot entry is GENERATION
     ## STAMPED — the entry packs `(generation shl 32) or offset` instead of a
     ## bare offset — and the header gained the chain generation, the two
     ## alternating `runId` slots, the producer registry and the attach counters.
@@ -164,10 +171,10 @@ const
     ## be read without matching it against the current generation.
   ShmGSetMagic* = ShmGSetMagicBase or ShmGSetLayoutRevision
   ShmGSetMagicV1* = ShmGSetMagicBase or 1'u64
-    ## The pre-HM-1 layout: no in-header `runId`, 128-byte header, and the runId
+    ## Revision-1 layout: no in-header `runId`, 128-byte header, and the runId
     ## carried in the FILE NAME.
   ShmGSetMagicV2* = ShmGSetMagicBase or 2'u64
-    ## The HM-1 layout: in-header `runId` at a fixed offset, 256-byte header,
+    ## Revision-2 layout: in-header `runId` at a fixed offset, 256-byte header,
     ## un-stamped slot entries (a bare arena offset).
     ##
     ## Neither legacy magic is ever attached — `headerCheck` accepts only the
@@ -350,9 +357,10 @@ func packGenStamped*(gen, value: uint64): uint64 {.inline.} =
   (gen shl SlotGenShift) or (value and SlotOffMask)
 
 const ShFlagDrained* = 1'u32
-  ## Header flag: every LIVE element of this shard has been copied forward into a
-  ## newer shard, so readers may skip it (§ flattening/retirement). Set by a
-  ## flattener with a release CAS AFTER all copies succeed; never cleared.
+  ## Header flag: every LIVE element of this shard has been copied forward into
+  ## a newer shard, so readers may skip it (flattening and retirement; see index
+  ## rule 5 in `tests/ac_index_model.nim`). Set by a flattener with a release
+  ## CAS AFTER all copies succeed; never cleared.
 
 const ShFlagChainRetired* = 2'u32
   ## Header flag, on SHARD0 only: the chain's owner has retired it and is
@@ -524,7 +532,7 @@ type
     runId*: string           ## the chain's run identity
     runIdFromHeader*: bool   ## true  ⇒ `runId` was read from shard0's HEADER
                              ## false ⇒ the header was unreadable (a LEGACY
-                             ##         pre-HM-1 chain, a truncated leftover, or
+                             ##         rev-1 chain, a truncated leftover, or
                              ##         not a shard at all) and `runId` is the
                              ##         best-effort name component the old
                              ##         `{appId}~{runId}.{boot}.{pid}` scheme
@@ -710,7 +718,7 @@ when shmGSetSupported:
     platformBootId()
 
   const
-    GrowthFactor* = 4       ## per-shard capacity multiplier (§4.3.1: 4–8)
+    GrowthFactor* = 4       ## per-shard capacity multiplier (4 to 8)
     LoadNum = 1
     LoadDen = 2             ## grow at load factor 0.5 (short probe chains)
 
@@ -719,11 +727,12 @@ when shmGSetSupported:
   when defined(shmGSetScheduleHooks):
     var forcedNextMapBase {.threadvar.}: pointer
     proc setForcedNextMapBase*(p: pointer) =
-      ## TEST-ONLY (design spec §4.5(b)): force the NEXT shard mapping to land at
-      ## a deliberately chosen base — `MAP_FIXED` on POSIX, the `lpBaseAddress`
-      ## argument of `MapViewOfFileEx` on Win32 — so a test can prove the segment
-      ## is position-independent (offsets only, no absolute pointers) even at a
-      ## base of the test's choosing. The hint is consumed by one map and cleared.
+      ## TEST-ONLY (verification obligation (b)): force the NEXT shard mapping
+      ## to land at a deliberately chosen base — `MAP_FIXED` on POSIX, the
+      ## `lpBaseAddress` argument of `MapViewOfFileEx` on Win32 — so a test can
+      ## prove the segment is position-independent (offsets only, no absolute
+      ## pointers) even at a base of the test's choosing. The hint is consumed
+      ## by one map and cleared.
       ##
       ## A chosen base must satisfy `shmGSetMapBaseAlignment`, which is 4 KiB on
       ## POSIX and 64 KiB on Win32 (the allocation granularity; a merely
@@ -1340,13 +1349,13 @@ when shmGSetSupported:
     ## The chain's base name; `shard{K}` is appended per shard. Encodes ONLY
     ## what the reaper needs — `dir/{appId}~{chainSeq}.{boot}.{pid}`: the appId
     ## scopes it (one app never reaps another's segments) and boot + owner pid
-    ## let it judge staleness (design spec §4.3.4).
+    ## let it judge staleness (README "The reaper").
     ##
     ## `chainSeq` is an OPAQUE per-owner uniquifier, not an identity: it exists
     ## only so one process can own several chains at once without them colliding
     ## on disk. The run identity lives in shard0's header — see `runId`.
     ##
-    ## The component layout is deliberately the same SHAPE as the pre-HM-1
+    ## The component layout is deliberately the same SHAPE as the revision-1
     ## `{appId}~{runId}.{boot}.{pid}`, so the reaper's `rsplit('.', 2)` finds
     ## boot and pid in the same positions for a legacy chain as for a current
     ## one and a legacy chain is still collected rather than skipped.
@@ -1442,11 +1451,12 @@ when shmGSetSupported:
   # --- producer registry (the quiescence evidence `reset` needs) -------------
   #
   # `reset` is sound ONLY if no producer can be mid-insert, and the natural
-  # quiescence point ("the monitored tree exited") is exactly the thing the §4.1
-  # incident showed cannot be assumed: a detached descendant outlived its root
-  # and kept producing. So the chain carries its own evidence — every producer
-  # records its pid in shard0's registry on attach and clears it on detach, and
-  # `reset` refuses while any registered pid is still ALIVE.
+  # quiescence point ("the monitored tree exited") is exactly the thing the
+  # orphaned-descendant incident (README "Design background") showed cannot be
+  # assumed: a detached descendant outlived its root and kept producing. So the
+  # chain carries its own evidence — every producer records its pid in shard0's
+  # registry on attach and clears it on detach, and `reset` refuses while any
+  # registered pid is still ALIVE.
   #
   # A producer that dies without detaching leaves a dead pid behind; that is
   # reclaimed (CAS to 0) by whoever next scans, so a crash does not make the
@@ -1924,7 +1934,8 @@ when shmGSetSupported:
   proc discoverMaxShard[K](s: var ShmGSetT[K]): int =
     ## The highest shard index to union: max(chainCount-1, any shard file found
     ## on disk). The directory scan catches a shard whose chain-count bump was
-    ## lost to a producer crash (publish-before-write robustness, §4.3.1).
+    ## lost to a producer crash (publish-before-write robustness, README
+    ## "Growth by sharding").
     result = chainCount(s) - 1
     let prefix = extractFilename(s.basePrefix) & ".shard"
     try:
@@ -1939,10 +1950,11 @@ when shmGSetSupported:
     except CatchableError: discard
 
   iterator items*[K](s: var ShmGSetT[K]): seq[byte] =
-    ## SINGLE-THREADED reader: union all shards, deduplicated. This is the source
-    ## of truth for the depfile (design spec §4.3.3). Union is the G-Set's
-    ## semilattice join, so duplicates across shards and partial/last-shard
-    ## writes fold cleanly; ordering is irrelevant (the output is canonicalized).
+    ## SINGLE-THREADED reader: union all shards, deduplicated. This is the
+    ## source of truth for the depfile (README "The single-threaded union
+    ## reader"). Union is the G-Set's semilattice join, so duplicates across
+    ## shards and partial/last-shard writes fold cleanly; ordering is irrelevant
+    ## (the output is canonicalized).
     ## Shards are visited oldest-first, and a drained shard is skipped — see
     ## `withPrimaryKeyHash` for why that order is the safe one under flattening.
     ## A shard whose file is present but will not map is skipped too, and that
@@ -2147,9 +2159,10 @@ when shmGSetSupported:
     ## generation flips would land bytes in the recycled set and they would be
     ## attributed to the NEXT action — a wrong dependency set, the cardinal sin.
     ## "The monitored tree exited" is the natural quiescence point but it is
-    ## exactly what the §4.1 incident showed cannot be assumed, so this checks
-    ## the chain's own producer registry and returns `rsBusyProducers` rather
-    ## than trusting the caller's lifecycle.
+    ## exactly what the orphaned-descendant incident (README "Design
+    ## background") showed cannot be assumed, so this checks the chain's own
+    ## producer registry and returns `rsBusyProducers` rather than trusting the
+    ## caller's lifecycle.
     ##
     ## Checking quiescence is not enough on its own: a producer could attach in
     ## the window BETWEEN the check and the commit and then insert under the new
@@ -2275,9 +2288,9 @@ when shmGSetSupported:
       false
 
   proc assertNoAbsolutePointers*[K](s: var ShmGSetT[K]) =
-    ## DEBUG (design spec §4.5(b)): assert every stored slot value is an in-shard
-    ## OFFSET, never an absolute pointer into the mapping. A leaked absolute
-    ## pointer would either fall inside the mapping's address window
+    ## DEBUG (verification obligation (b)): assert every stored slot value is an
+    ## in-shard OFFSET, never an absolute pointer into the mapping. A leaked
+    ## absolute pointer would either fall inside the mapping's address window
     ## `[base, base+size)` or exceed the shard size; either is a
     ## position-independence bug that would fault at a different mmap base.
     let gen = currentGeneration(s)
@@ -2308,14 +2321,14 @@ when shmGSetSupported:
     ## segment). Returns nil if unmapped.
     if s.shards.len > 0: cast[pointer](s.shards[0].base) else: nil
 
-  # --- reaper (cross-restart GC, design spec §4.3.4) ------------------------
+  # --- reaper (cross-restart GC, README "The reaper") ------------------------
 
   proc readAnchorRunId(anchor: string;
       held = InvalidShmFile): tuple[fromHeader: bool; runId: string] =
     ## Read a chain's RUN IDENTITY out of shard0's header with a plain bounded
     ## `read` — nothing is mapped and no field is trusted. The reaper points this
     ## at whatever files it finds in a shared directory, which include legacy
-    ## (pre-HM-1) chains, chains of another key discipline, truncated leftovers
+    ## (rev-1) chains, chains of another key discipline, truncated leftovers
     ## and files that are not shards at all, so every one of those must read as
     ## "no header identity" rather than as arbitrary bytes.
     ##
@@ -2390,7 +2403,7 @@ when shmGSetSupported:
     ## shard0 (`flock(LOCK_EX|LOCK_NB)`, `LockFileEx` on Win32) guards
     ## a run that is just starting.
     ##
-    ## MIGRATION: a chain written under the pre-HM-1 naming
+    ## MIGRATION: a chain written under the revision-1 naming
     ## (`{appId}~{runId}.{boot}.{pid}`) has the same component SHAPE, so it is
     ## scoped, judged and COLLECTED by exactly this rule — never skipped and left
     ## to leak. It cannot be attached any more (its header magic is the old

@@ -91,10 +91,10 @@ suite "A. the identity instantiation is bit-for-bit the pre-existing structure":
     #
     # RE-BASELINED, deliberately, twice:
     #
-    #  rev 1 → 2 (HM-1) — `runId` moved out of the shard file NAME and into the
+    #  rev 1 → 2 — `runId` moved out of the shard file NAME and into the
     #  header, growing it 128 → 256 bytes and shifting the slot array + arena.
     #
-    #  rev 2 → 3 (HM-2, these digests) — every slot entry became GENERATION
+    #  rev 2 → 3 (these digests) — every slot entry became GENERATION
     #  STAMPED and the header grew 256 → 1472 bytes (the chain generation, the
     #  two alternating runId slots, the producer registry, the attach counters).
     #  Derived from the rev-2 bytes MECHANICALLY, not re-captured: magic low byte

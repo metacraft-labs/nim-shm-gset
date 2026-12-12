@@ -1,8 +1,8 @@
 /*
- * CDSChecker port of the slot-claim publish->follow pair (design spec §4.5(a)),
- * the message-passing shape shared by all seven of the library's publish pairs.
- * See seal-vs-register.c in this directory for why these are ports rather than
- * the shipped cores.
+ * CDSChecker port of the slot-claim publish->follow pair (verification
+ * obligation (a)), the message-passing shape shared by all seven of the
+ * library's publish pairs. See seal-vs-register.c in this directory for why
+ * these are ports rather than the shipped cores.
  *
  * Producer: write the arena record bytes, then publish the slot with a RELEASE
  * store. Reader: ACQUIRE-load the slot and, only if it is non-zero, follow it to

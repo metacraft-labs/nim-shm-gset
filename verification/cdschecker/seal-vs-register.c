@@ -1,6 +1,6 @@
 /*
  * CDSChecker port of the seal / producer-registry handshake (`reset` vs
- * `attachSetT`), design spec §4.5(a), HM-2. Third independent tool over the
+ * `attachSetT`), verification obligation (a). Third independent tool over the
  * same property that ../litmus/reset-seal-vs-register.litmus states to herd7
  * and that ../core/shm_gset_reset_core.c states to GenMC.
  *

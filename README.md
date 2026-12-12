@@ -24,7 +24,7 @@ regardless of write order, writer, or duplication.
 - **Lock-free open-addressed hash table**, linear-probe on collision.
 - **File-backed** (one file per shard, `mmap(MAP_SHARED)`): "persists" == "the
   file exists", decoupled from mapping count, surviving producer death and
-  `exec` (the cross-OS lifetime the campaign requires).
+  `exec` (see "Cross-OS lifetime" under "Design background").
 - **Position-independent**: the only things in shared memory are **offsets**
   (a slot holds the byte offset of its record within the same shard) and
   **counts** (the chain length). No absolute pointer lives in the segment, so it
@@ -47,8 +47,8 @@ regardless of write order, writer, or duplication.
   reports saturation.
 - **Single-threaded final merge**: the reader unions all shards into the
   authoritative distinct set. The final union is taken by `collectFinal`
-  (§"The final union"), which first closes admission and waits for inserts in
-  flight; `items` / `snapshot` read a set that may still be growing.
+  (see "The final union" below), which first closes admission and waits for
+  inserts in flight; `items` / `snapshot` read a set that may still be growing.
 - **Reaper** (`reapStaleSegments(dir, appId)`): cross-restart GC of shard files
   whose owner is gone (boot-id + owner-pid staleness, `flock`-guarded against a
   starting run). SCOPED to one `appId`: anchors are named
@@ -92,6 +92,135 @@ regardless of write order, writer, or duplication.
 - **Portable no-op arm**: still compiles everywhere else; `shmGSetSupported ==
   false` on any platform the shim does not cover, where every op reports
   unavailable.
+
+## Design background
+
+The code, the tests and the verification artifacts refer back to the concepts
+below by these headings. Each is explained here so that the reference resolves
+inside this repository.
+
+### Requirement labels (LF-1, LF-2, LF-4, LF-5)
+
+The set exists to carry a dependency capture **without loss**. Four short
+labels name the requirements it is held to; each is asserted by a test:
+
+- **LF-1 — loss-freedom.** Every element a producer hands to the set either
+  reaches the consumer's final union or is accounted for by an explicit,
+  counted signal (the growth-failure counter, `emOversize`, `emSaturated`),
+  which the consumer turns into an "incomplete capture" verdict. No silent drop.
+- **LF-2 — no orphan producer, fail fast.** A producer that has no attached
+  consumer does not quietly write somewhere nobody reads; it reports
+  `emUnavailable` and its caller treats the capture as incomplete. The
+  transport interface (below) owns the host lifecycle so that a well-formed
+  host cannot end up with producers and no consumer.
+- **LF-4 — no hang against a dead consumer.** A producer is never blocked
+  waiting on a consumer. For this set the property is structural: insert has no
+  wait in it. A consumer that marked itself gone makes `emit` fail fast with
+  `emConsumerGone`.
+- **LF-5 — oversize is not loss.** An element larger than a shard's arena is
+  still captured, because the chain grows to fit it. An allocation that is
+  genuinely impossible surfaces as signalled saturation, and a producer
+  configured with a hard per-element cap reports `emOversize`. Neither is a
+  silent drop.
+
+### The orphaned-descendant incident
+
+Several comments call a particular process shape "the orphaned-descendant
+incident". It is the case that motivates this library's fail-fast and
+quiescence rules: a long-lived process started inside a monitored process tree
+(a daemon, say) **outlived the monitored root**. The root exited, its host
+stopped consuming and cleaned up — but the descendant kept running and kept
+producing records into a file that no consumer would ever read again, until
+that file filled the disk.
+
+Two consequences follow, and the code is written around both:
+
+- "the monitored tree has exited" is **not** evidence that every producer is
+  gone, so `reset` checks for live attached producers instead of assuming it
+  (see "The quiescence precondition is the crux"), and the pool bounds how
+  long it retries a chain such a descendant keeps busy;
+- a producer with no consumer must fail fast rather than accumulate (LF-2,
+  LF-4 above).
+
+### Growth by sharding
+
+The set never migrates a live table. When the newest shard reaches a load
+factor of 0.5 (or its arena is exhausted), a producer creates a new shard file
+`GrowthFactor` (4) times larger, initialises it fully, links it under its final
+name with an exclusive `link` — so of two concurrent growers exactly one wins
+and the other's file is abandoned and cleaned up, never leaked — and only then
+bumps the chain count ("publish-before-write"). Producers that have not yet
+noticed the new shard keep inserting into older ones; that is harmless because
+nothing is ever copied out of a shard and the reader unions every shard. The
+low load factor keeps probe runs short and guarantees the union reader room.
+Shard0, the well-known first shard, carries the control block and is never
+replaced, only appended past.
+
+### Cross-OS lifetime
+
+Shards are **regular files**, mapped with `mmap(MAP_SHARED)` on POSIX and with
+`CreateFileMapping` over a real file handle on Windows, rather than anonymous
+or named shared memory. The reason is that named shared-memory lifetime differs
+by OS: a POSIX `shm_open` object persists until it is unlinked, but a Windows
+page-file-backed section is destroyed when its last handle closes, so if every
+producer died before the consumer mapped it the data would be gone. With
+file-backing, "the data persists" means "the file exists" on every OS —
+independent of how many processes have it mapped, surviving producer death and
+`exec`. It also sidesteps macOS's short `shm_open` name limit and Windows'
+section-namespace privileges. A tmpfs directory (`/dev/shm`) avoids writeback
+on Linux.
+
+### The single-threaded union reader
+
+Only one reader — the consumer — computes the result. It walks the whole chain
+and unions every shard into one ordinary, sequential table: no CAS and no
+atomics, so it can pack densely. Because merge is set union, duplicates across
+shards, elements written into an older shard after a newer one was linked, and
+a partially filled last shard all fold cleanly, and order is irrelevant. This
+union is the source of truth for the capture. "The final union" (under "API
+sketch") gives the admission-closing protocol that makes it final.
+
+### The reaper
+
+`reapStaleSegments(dir, appId)` is the cross-restart garbage collector for
+shard files left behind when the consumer itself crashed. A chain is stale when
+it was created on a different boot (the boot id in its name differs: after a
+reboot pids mean nothing) or when its owner pid is dead on the current boot.
+Chains whose owner is alive are left alone, and an `flock` on shard0 protects a
+run that is just starting. The reaper is scoped to one `appId`, as described in
+the "What it is" list.
+
+### The transport interface
+
+`shm_gset/transport` is a transport-agnostic producer/consumer surface, so that
+a capture host can swap this set for another lossless transport (such as the
+ring in `nim-shm-queue`) as a configuration choice rather than a rewrite:
+
+- the **host** calls `startHost` (creates the chain and registers consumer
+  liveness), hands the host's `path0` to producers, reads the union, and calls
+  `finish` (mark the consumer gone, detach);
+- a **producer** calls `attachProducer(path0)`, then `emit(blob)`, which
+  returns exactly one `EmitStatus` — `emInserted`, `emExists`,
+  `emConsumerGone`, `emOversize`, `emSaturated` or `emUnavailable` — and never
+  a "spilled to a file" outcome.
+
+Owning the lifecycle in the interface is what closes the LF-2 gap of a
+hand-rolled host that forgets to register its consumer.
+
+### Header layout revisions
+
+The shard header layout has three revisions, recorded in the magic word
+(`shardLayoutRevision`):
+
+- **revision 1** — the run identity is part of the shard file NAME, with a
+  128-byte header;
+- **revision 2** — the run identity moved into a 256-byte header ("`runId` is
+  out of the filename"), so the name carries only scoping and staleness;
+- **revision 3** — every slot entry is generation-stamped, which is what makes
+  `reset` O(1) ("Reset and recycling").
+
+The recycling pool (`shm_gset/pool`) is built on revision 3 and does not
+change the layout.
 
 ## The key discipline is a parameter
 
@@ -159,7 +288,7 @@ discard p.insert(elementBytes)         # isInserted | isExists | isSaturated | i
 discard p.insertNoGrow(lossElementBytes)
 
 # CONSUMER: the final union (source of truth for the depfile), taken after
-# admission is closed and inserts in flight have drained (§"The final union").
+# admission is closed and inserts in flight have drained ("The final union").
 let final = s.collectFinal(drainBound)
 for element in final.elements: ...
 if not final.complete: ...              # a producer may still insert ⇒ mcIncomplete
@@ -335,8 +464,8 @@ the default. Without a budget a chain is bounded only by the per-shard cap and
 growth geometry, which at a consumer's default sizes is a figure nobody chose.
 
 The generation is a field of the FIXED header, not a policy-owned
-`extraControlWords` entry. The milestone assumed the latter (the doc comment on
-`extraControlWords` advertises "a global generation counter"), but it is the
+`extraControlWords` entry. The first design assumed the latter (the doc comment
+on `extraControlWords` advertises "a global generation counter"), but it is the
 wrong hook here for two reasons: the extra control words are the POLICY's, and
 the keyed action-cache discipline already uses word 0 for its own tombstone
 generation, which the library would have had to steal; and reserving one for
@@ -357,10 +486,11 @@ action — a wrong dependency set, the cardinal sin this library exists to
 prevent.
 
 The natural quiescence point is "the monitored process tree has fully exited".
-**That must be checked, not assumed.** The §4.1 incident is precisely a
-descendant that outlived its root and kept producing — the same class that makes
-reset dangerous. So `reset` verifies no live attached producers remain and
-**refuses** otherwise, rather than trusting the caller's lifecycle.
+**That must be checked, not assumed.** The orphaned-descendant incident (see
+"Design background") is precisely a descendant that outlived its root and kept
+producing — the same class that makes reset dangerous. So `reset` verifies no
+live attached producers remain and **refuses** otherwise, rather than trusting
+the caller's lifecycle.
 
 The evidence lives in the chain: shard0 carries a **producer registry**
 (`MaxRegisteredProducers` pid entries). `attachSet` claims one and `detach`
@@ -393,7 +523,8 @@ are sequentially consistent. Removing the seal from the model violates the
 no-cross-generation-leakage invariant; downgrading it to release/acquire in the
 C11 core reproduces the leak on real x86-64 hardware.
 
-**This is the case for the §4.5 tier, and it is worth stating plainly.** The
+**This is the case for the formal tier (obligation (a) under "Verification
+obligations"), and it is worth stating plainly.** The
 quiescence check passes every functional test that can be written for it: the
 chain really is quiescent when it is checked, every producer really has exited,
 and a test can only observe the states the implementation lets it reach. The
@@ -575,7 +706,7 @@ keeps the two from diverging.
 interchangeable: `rsBusyProducers` is transient and is RETRIED (the refusal
 count rides on the idle entry across acquires, so retries are spread over real
 time), but only up to a budget — a detached descendant that never exits, the
-§4.1 shape, would otherwise wedge the pool on one chain forever.
+orphaned-descendant shape, would otherwise wedge the pool on one chain forever.
 `rsProducersUntracked` and `rsGenerationExhausted` RETIRE the chain, because
 neither can be relied on to clear and a chain that quietly stops recycling for
 the life of the host is worse than one chain's lost capacity. `rsInvalidRunId`
@@ -585,7 +716,7 @@ Retiring UNLINKS the shard files rather than leaving them to the reaper, which
 collects only when the owner pid is dead — and the owner is the pool's process,
 alive by construction.
 
-The lifecycle has its own §4.5 artifact: `verification/tla/shm_gset_pool.tla`
+The lifecycle has its own formal artifact: `verification/tla/shm_gset_pool.tla`
 checks that no two in-flight actions share a chain, that no chain is handed out
 whose generation did not advance, that a leased chain is never recycled under
 its holder, that retirement is final, that no chain is lost track of, and that a
@@ -653,13 +784,88 @@ Honest limit: a build that predates a diagnostic cannot emit it, so the
 `attachFailure`/`shardLayoutRevision` pair is effective from revision 3 forward
 and in both directions between any two revisions that have it.
 
-### Verification obligations
+## Verification obligations
+
+This is a lock-free, **multi-process**, weak-memory, crash-exposed data
+structure. Its dangerous bugs are memory-ordering and interleaving-window
+defects that an x86 stress run passes for months and that surface only on
+ARM64, under a rare schedule, at a different mapping base, or after an unlucky
+kill. Functional tests alone are therefore insufficient, and the verification
+plan is held to the obligations below. Two rules apply to all of them: every
+atomic carries a documented memory order and a test that pins it, and the
+model-checked core is the **same compilation unit that ships**, not a
+paraphrase of it. Other files cite these obligations by letter
+(`verification/README.md` records what ran and what could not):
+
+- **(a) Formal / exhaustive checking, before trusting any stress run.**
+  - A **TLA+ model** of the protocol (slot-claim, probe run, arena reserve,
+    shard append, reader union, reaper), checked with TLC for the safety
+    invariants — no lost element, no phantom element, the reader always
+    observes a valid union, probe runs are never corrupted, the shard chain
+    never loses a linked shard, the reaper never reaps a live run — and for
+    the liveness properties (every intended insert eventually becomes visible;
+    no producer is stuck).
+  - **Stateless model checking under weak memory** of the extracted C11
+    atomics core with GenMC, CDSChecker and Nidhugg: exhaustive over
+    interleavings *and* C11 relaxed-memory reorderings, on a deliberately tiny
+    table (few slots, forced hash collisions, two or three producers). This is
+    what catches a missing acquire/release on an x86 machine.
+  - **Litmus tests** (`herd7`) for each release→acquire pair the code relies
+    on — slot publish, arena-offset publish, shard-link publish, the
+    consumer-liveness token — under each architecture's memory model (x86-TSO,
+    ARMv8, RISC-V).
+- **(b) Position independence.** A shard is mapped at different virtual
+  addresses in different processes, so any absolute pointer stored in shared
+  memory is a bug: every intra-shard reference is an offset. Tested by mapping
+  a shard at deliberately different bases in producer and consumer
+  (`MAP_FIXED`) and asserting identical results, plus a debug assertion that
+  rejects any stored value that falls in the mapping's own address range.
+- **(c) Structure-specific adversarial interleavings**, each driven
+  deterministically through the schedule hooks (`-d:shmGSetScheduleHooks`) and
+  also run as randomised stress: two producers racing one empty slot for
+  different elements; forced-collision probe runs; torn element visibility (a
+  reader must never see a published slot whose bytes are not fully visible);
+  arena reserve/write/publish ordering and arena exhaustion; an insert into an
+  older shard after a newer one was linked; two producers growing the chain at
+  once (exactly one wins, the loser's file is never leaked); and the reaper
+  racing a run that is just starting, a live owner's freshly linked shard, and
+  the consumer's own restart.
+- **(d) Crash / fault injection across real processes** (fork, not threads).
+  `SIGKILL` producers at every publishing point — mid slot-claim, mid arena
+  write, mid shard link, mid shard0 initialisation — and require the
+  consumer's union to stay correct: torn slots skipped, unpublished arena
+  offsets ignored, an allocated-but-unlinked shard ignored, a linked but
+  partly filled shard unioned up to what was published. Any lock must recover
+  from a dead owner. Tiny shards force constant growth; injected delays widen
+  every window.
+- **(e) Producer ordering in the capture shim.** The property that a monitored
+  process never receives observed data before the corresponding element is
+  published belongs to the producer (io-mon's shim), not to this library. It
+  is listed so the letters stay stable, and is verified there.
+- **(f) End-to-end oracle and long randomised soak.** Every run checks a
+  ground-truth oracle: each producer logs the elements it intended to insert,
+  and the final union must equal the union of those logs exactly — zero loss,
+  zero phantom — with no dangling arena offset and every loss or growth-failure
+  counter at zero. The soak runs that oracle at scale under randomised
+  scheduling (`rr` chaos mode), for hours, on both x86 and ARM64.
+- **(g) Dynamic race detectors.** ThreadSanitizer on a single-process *thread*
+  harness running the same atomics (TSAN does not cross the process boundary,
+  so it validates the algorithm, never the multi-process layer — the two are
+  kept separate); ASan/UBSan for arena and mapping bounds; Valgrind DRD and
+  helgrind as a second, independently implemented happens-before detector.
+
+**The ARM64 requirement.** All of the above applies on ARM64 as well as on
+x86-64, because x86-TSO forbids most of the reorderings that ARMv8 allows: an
+ordering bug can pass every x86 run and fault only on ARM hardware such as
+Apple silicon. Where an obligation can only be met on real ARM64 silicon,
+`verification/README.md` says so.
+
+### What reset adds
 
 Reset is a lock-free, multi-process, weak-memory, crash-exposed operation, so it
-enters the **same §4.5 regime as `insert`** — functional tests alone are
-insufficient, and the model-checked core must be the shipped compilation unit.
-Additions, one per hazard above (see `verification/README.md` for what RAN and
-what could not):
+enters the **same regime as `insert`** — the model-checked core must be the
+shipped compilation unit. Additions, one per hazard described under "Reset and
+recycling":
 
 - **TLA+** — two new safety invariants: *no element inserted before reset N is
   ever visible after reset N* (no cross-generation leakage), and *no element
@@ -677,7 +883,7 @@ what could not):
 - **Recycle soak** — N successive recycles with disjoint input sets; the oracle
   is that each generation's union equals exactly its intended set. This is the
   end-to-end proof that recycling cannot cross-attribute.
-- **ARM64 as well as x86**, per §4.5.
+- **ARM64 as well as x86**, as for every obligation above.
 
 The artifacts are all in place: `tests/test_shm_gset_reset.nim` (16 cases, real
 forked producers, a `setsid`-detached grandchild, real `SIGKILL` at every publish
@@ -701,25 +907,27 @@ Both of the previously-open items have moved, one fully and one partly:
   and the seal handshake Forbidden under `aarch64.cat`, and proves their
   downgrades ALLOWED there while x86-TSO forbids them — the "passes on x86,
   faults on Apple silicon" asymmetry, demonstrated rather than asserted. What
-  remains open needs real silicon: the §4.5(f) multi-hour ARM64 soak, an aarch64
-  Nim toolchain for the library itself (only the C cores cross-build today), and
-  a real ARM64 kernel. `just verify-aarch64` remains a **functional** qemu-user
-  check, and its `-DRELAXED_SEAL` control reporting ZERO is still exactly how
-  you can tell qemu is not modelling the store buffer.
+  remains open needs real silicon: the multi-hour ARM64 soak of obligation (f),
+  an aarch64 Nim toolchain for the library itself (only the C cores cross-build
+  today), and a real ARM64 kernel. `just verify-aarch64` remains a
+  **functional** qemu-user check, and its `-DRELAXED_SEAL` control reporting
+  ZERO is still exactly how you can tell qemu is not modelling the store
+  buffer.
 
 ## Test & benchmark
 
 ```bash
 just test     # functional + multi-process concurrency (or: nimble test, once committed)
-just verify   # the whole §4.5 formal / weak-memory tier, all tools from flake.nix
-just bench    # M1 transport head-to-head vs nim-shm-queue (needs ../nim-shm-queue)
+just verify   # the whole formal / weak-memory tier, all tools from flake.nix
+just bench    # transport head-to-head vs nim-shm-queue (needs ../nim-shm-queue)
 ```
 
 Both runners cover the SAME suite — 101 `[OK]` / 0 `[FAILED]` / 0 `[SKIPPED]`
 each — and that is enforced rather than trusted. They diverged for months
 (`just test` 101, `nimble test` 85: four files were registered in the Justfile
-alone, including the §4.5 SIGKILL fault-injection battery), unnoticed because
-`nimble` was not installed anywhere and `nimble test` simply exited 127.
+alone, including the SIGKILL fault-injection battery of obligation (d)),
+unnoticed because `nimble` was not installed anywhere and `nimble test` simply
+exited 127.
 `nimble` is in `flake.nix` now, and `just check-runner-parity` —
 `scripts/check-runner-parity.sh`, the first step of BOTH runners — fails if the
 two disagree on which `tests/**/*.nim` they compile, on the flags any of them is
@@ -747,8 +955,10 @@ this repo's pinned flake rather than `nix shell nixpkgs#…`.
 
 ## Status
 
-M1 skeleton (this campaign): file-backed, position-independent, sharded growth,
-intern arena, single-threaded merge, reaper, schedule hooks. The full concurrency
-verification plan (TLA+/GenMC/litmus, ARM64, kill-injection soak) is M2.
+Implemented: file-backed, position-independent, sharded growth, intern arena,
+single-threaded merge, reaper, schedule hooks, reset/recycling and the host-side
+pool. The verification tier of "Verification obligations" is in place;
+`verification/README.md` records what ran, and the ARM64 items that still need
+real ARM64 hardware.
 
 Apache-2.0.

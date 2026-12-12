@@ -1,7 +1,7 @@
 -------------------------------- MODULE shm_gset --------------------------------
 (***************************************************************************)
 (* TLA+/PlusCal model of the `nim-shm-gset` shared-memory G-Set protocol     *)
-(* (design spec io-mon-Lossless-Event-Capture §4.5(a)).                     *)
+(* (verification obligation (a), top-level README.md).                      *)
 (*                                                                          *)
 (* WHAT THIS MODELS — the LOGICAL protocol under interleaving semantics:    *)
 (*   * empty-slot claim (CAS 0 -> element) with linear probing,             *)
@@ -127,9 +127,10 @@ ASSUME Home \in [Elements -> 0..(Cap-1)]
   }
 
   \* The cross-restart reaper. It may fire at any time but MUST refuse to GC a
-  \* run that holds shard0's flock (design spec §4.3.4 / §4.5(c)). Here the run
-  \* is live for the whole trace (flockHeld = TRUE), so a correct reaper never
-  \* removes a shard; TLC checks the guard cannot be bypassed.
+  \* run that holds shard0's flock (README "The reaper"; verification obligation
+  \* (c)). Here the run is live for the whole trace (flockHeld = TRUE), so a
+  \* correct reaper never removes a shard; TLC checks the guard cannot be
+  \* bypassed.
   fair process (reaper = 0) {
    Reap:
     if (~flockHeld) {
@@ -328,8 +329,9 @@ ReaderSeesValidUnion ==
 \* (chain <= |existing|). The reverse window is legitimate and IS covered: a
 \* freshly-linked shard whose chain-bump has not happened yet (exists[k] but
 \* k > chain) is still discovered by the reader, which unions ExistingShards
-\* (the directory scan of design spec §4.3.1), NOT 1..chain. That publish-before-
-\* bump window is the crash-robustness property, so it must NOT be flagged.
+\* (the directory scan of README "Growth by sharding"), NOT 1..chain. That
+\* publish-before-bump window is the crash-robustness property, so it must NOT
+\* be flagged.
 ChainAcyclicNoLostShard ==
     /\ chain \in 1..MaxShards
     /\ exists[1] = TRUE

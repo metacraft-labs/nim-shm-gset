@@ -1,13 +1,14 @@
-## Deterministic schedule-hook seams for `nim-shm-gset` (design spec §4.5(c)).
+## Deterministic schedule-hook seams for `nim-shm-gset` (verification
+## obligation (c), README "Verification obligations").
 ##
 ## Every concurrency-sensitive site in the set (slot-claim CAS, arena-offset
 ## publish, shard-link publish, chain-count bump) calls `scheduleHook(point)`.
 ## In a normal build the hook is a **compile-time no-op** (the call folds away),
 ## so it costs nothing on the hot path. Under `-d:shmGSetScheduleHooks` a test can
 ## install a callback that yields / sleeps / coordinates at a chosen point to
-## drive a specific interleaving deterministically — this is the scaffolding M2's
-## adversarial-interleaving regression tests build on, landed here so the
-## verification harness is not a retrofit (M1 exit criteria).
+## drive a specific interleaving deterministically — this is the scaffolding the
+## adversarial-interleaving regression tests build on, landed together with the
+## structure so the verification harness is not a retrofit.
 ##
 ## The hook is a plain thread-local proc pointer, so it works for the in-process
 ## thread harness (TSAN / deterministic scheduling). It deliberately does NOT
@@ -28,7 +29,7 @@ type
     spBeforeChainBump     ## about to CAS shard0.chainCount n -> n+1
     spBeforeArenaReserve  ## about to CAS the generation-stamped arena bump
                           ## pointer (reserve or rebase)
-    # --- reset / recycling publish points (HM-2) ---
+    # --- reset / recycling publish points ---
     # These four bracket the ONLY writes `reset` performs, in the order it
     # performs them, so a kill-injection harness can crash a host at each and
     # assert the chain reads as fully-old or fully-new — never half-reset.
