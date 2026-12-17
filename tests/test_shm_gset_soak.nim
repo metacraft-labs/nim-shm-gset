@@ -125,8 +125,11 @@ when isMainModule:
     rcPer = 500
   let rcDir = getTempDir() / ("shmgset-recycle-soak-" & $ownPid())
   removeDir(rcDir); createDir(rcDir)
+  # The tiny shard0 makes every round grow the chain, and since a pool retires
+  # a grown chain on release by default (`maxIdleShards = 1`), this soak asks
+  # for the keep-warm path it measures: one chain serving every round.
   var gsetPool = newSetPool(rcDir, "io-mon", shard0Cap = 16, shard0ArenaCap = 512,
-    maxIdle = 2)
+    maxIdle = 2, maxIdleShards = 0)
   echo "recycle soak: ", rounds, " recycles x ", rcProc, " producers x ",
     rcPer, " distinct, tiny shards"
 

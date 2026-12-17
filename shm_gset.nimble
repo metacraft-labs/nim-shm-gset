@@ -109,6 +109,10 @@ task test, "Build + run the nim-shm-gset test suite":
   # `rsGenerationExhausted` policy case needs the compile-time-gated generation
   # seam, so the file does not compile without it and cannot silently degrade.
   exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_shm_gset_pool.nim"
+  # A grown chain is retired on release, not kept warm (`maxIdleShards`).
+  exec "nim c -r " & testFlags & " tests/test_shm_gset_pool_retention.nim"
+  # A chain byte budget bounds the total size of a set's shard files.
+  exec "nim c -r " & testFlags & " tests/test_shm_gset_chain_budget.nim"
   # The many-process soak oracle, which now also carries the pool's
   # `recycle_soak`: N successive recycles through the pool with disjoint input
   # sets, oracle = each generation's union is EXACTLY its intended set.

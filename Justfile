@@ -162,6 +162,10 @@ test: check-no-private-references check-runner-parity
     # generation seam. Without it the file does not compile, so it cannot
     # silently degrade into a weaker run. Must stay in step with the nimble task.
     nim c -r {{nim_flags}} -d:shmGSetScheduleHooks tests/test_shm_gset_pool.nim
+    # A grown chain is retired on release, not kept warm (`maxIdleShards`).
+    nim c -r {{nim_flags}} tests/test_shm_gset_pool_retention.nim
+    # A chain byte budget bounds the total size of a set's shard files.
+    nim c -r {{nim_flags}} tests/test_shm_gset_chain_budget.nim
     # Soak: the many-process oracle of verification obligation (f), plus the
     # pool's `recycle_soak` — N successive recycles through the pool with
     # disjoint input sets, oracle = each generation's union is EXACTLY its
