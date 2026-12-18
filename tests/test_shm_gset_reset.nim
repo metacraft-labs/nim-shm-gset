@@ -148,6 +148,15 @@ proc attachProbe(args: seq[string]) =
   if ok: pr.detach()
   exitChild(if ok: 0 elif f == afRecycling: 20 else: 21)
 
+proc publishPid(pidFile: string) =
+  ## Write this process's pid so that the file APPEARS complete: the parent waits
+  ## for `pidFile` to exist and then parses it, so a plain `writeFile` (create,
+  ## then write) let it read an empty file in between ("invalid unsigned
+  ## integer"). Written beside it and renamed into place, it exists only whole.
+  let tmp = pidFile & ".tmp"
+  writeFile(tmp, $ownPid())
+  moveFile(tmp, pidFile)
+
 proc neverDetachingProducer(args: seq[string]) =
   ## Attach, emit, publish this process's pid, and then NEVER detach — the
   ## registry entry this leaves behind is what the caller kills and then expects
@@ -157,7 +166,7 @@ proc neverDetachingProducer(args: seq[string]) =
   var pr = attachProducer(path0)
   if not pr.available: exitChild(2)
   discard pr.emit(bytesOf("half-written"))
-  try: writeFile(pidFile, $ownPid())
+  try: publishPid(pidFile)
   except CatchableError: exitChild(4)
   while true: os.sleep(60_000)           # never detaches
 
@@ -174,7 +183,7 @@ proc detachedDescendant(args: seq[string]) =
   if not pr.available: exitChild(2)
   if pr.emit(bytesOf("from-detached-descendant")) notin {emInserted, emExists}:
     exitChild(3)
-  try: writeFile(pidFile, $ownPid())
+  try: publishPid(pidFile)
   except CatchableError: exitChild(4)
   while not fileExists(goFile): os.sleep(5)
   pr.detach()
