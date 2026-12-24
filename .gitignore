@@ -1,3 +1,8 @@
+# Compiled test programs have no extension on POSIX; the sources (.nim, .sh) do.
+# Keep these two lines first: a later rule such as *.exe must still win.
+tests/test_*
+!tests/test_*.*
+
 # Nim build artifacts
 nimcache/
 # Per-checkout nimcache (config.nims): every Nim compile in this checkout
