@@ -308,10 +308,11 @@ xprocChildEntry()
 # --- pid reuse while an attacher's dead-entry scan is paused ---------------
 #
 # The scenario runs in a process of its own, re-executed under
-# `unshare -Ur --pid --fork --mount-proc`: inside a new pid namespace,
-# writing `ns_last_pid` chooses the next pid, so the reuse is real and needs no
-# wrap-around. It prints `KEY=VALUE` lines, and the unittest case below asserts
-# on them. Linux only, because no other platform lets a test choose a pid.
+# `unshare -Ur --pid --fork --mount-proc --propagation slave`: inside a new
+# pid namespace, writing `ns_last_pid` chooses the next pid, so the reuse is
+# real and needs no wrap-around. It prints `KEY=VALUE` lines, and the unittest
+# case below asserts on them. Linux only, because no other platform lets a test
+# choose a pid.
 
 when defined(linux):
   const PidReuseFlag = "--pid-reuse-scenario"
@@ -418,9 +419,13 @@ when defined(linux):
     quit(0)
 
   proc runPidReuse(dir, mode: string): Table[string, string] =
+    # `slave`, because unshare's default is `private`: a private copy of a mount
+    # stays when the host unmounts it, and keeps that file system in use until
+    # the scenario ends. In a slave namespace an unmount of a shared host mount
+    # arrives here too, and the /proc mounted here does not reach the host.
     let (output, code) = execCmdEx(quoteShellCommand(["unshare", "-Ur",
-      "--pid", "--fork", "--mount-proc", getAppFilename(), PidReuseFlag, dir,
-      mode]))
+      "--pid", "--fork", "--mount-proc", "--propagation", "slave",
+      getAppFilename(), PidReuseFlag, dir, mode]))
     result["EXIT"] = $code
     for line in output.splitLines:
       let eq = line.find('=')
