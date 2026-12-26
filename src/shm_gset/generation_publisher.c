@@ -97,7 +97,9 @@ shm_gset_generation_publish_status shm_gset_publish_prepared_generation(
     const uint64_t current = __atomic_load_n(s->generation, __ATOMIC_ACQUIRE);
     if (!current || current > UINT32_MAX) return SHM_GSET_INVALID_STATE;
     if (current != g) return SHM_GSET_GENERATION_CHANGED;
-    if (!__atomic_load_n(s->alive, __ATOMIC_ACQUIRE)) return SHM_GSET_CONSUMER_GONE;
+    /* The token holds the generation it admits (0 = closed): a token for any
+     * other generation is not this publisher's consumer. */
+    if (__atomic_load_n(s->alive, __ATOMIC_ACQUIRE) != g) return SHM_GSET_CONSUMER_GONE;
     uint64_t seen = __atomic_load_n(s->word, __ATOMIC_ACQUIRE);
     for (;;) {
         if (seen >= g) {

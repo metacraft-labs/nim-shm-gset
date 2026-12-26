@@ -15,8 +15,9 @@
  *   5. seal / registry         SEQ_CST store+load vs SEQ_CST RMW+load
  *                                                       (reset vs attachSetT)
  *
- * Site 5 is the only sequentially-consistent pair in the library and it is here
- * because it MUST be: it is a store-buffer (Dekker) shape, and "neither side
+ * Site 5 is one of the library's two sequentially-consistent pairs (the other
+ * closes admission for the final union and is not modelled in this core) and
+ * it is here because it MUST be: it is a store-buffer (Dekker) shape, and "neither side
  * sees the other" is permitted by acquire/release AND by x86-TSO. See the
  * `-DRELAXED_SEAL` build below, which is the control.
  *

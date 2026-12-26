@@ -910,10 +910,15 @@ suite "reset REFUSES unless the chain is quiescent":
     # counter there directly rather than reasoning about it.
     let dir = freshDir("wrap")
     defer: removeDir(dir)
-    var s = createSet(dir, "io-mon", "last", shard0Cap = 32,
+    var s = createSet(dir, "io-mon", "first", shard0Cap = 32,
       shard0ArenaCap = 1024)
     check s.available
-    s.forceGenerationForTest(MaxGeneration)
+    # Reach the last generation by a real reset from the one before it, so
+    # the liveness token is armed for it as for any generation: forcing the
+    # generation word alone would leave the token on generation 1, and every
+    # insert is refused when the token does not admit its generation.
+    s.forceGenerationForTest(MaxGeneration - 1)
+    check s.reset("last") == rsReset
     check s.generation == MaxGeneration
     check s.insert(bytesOf("at-the-last-generation")) == isInserted
     check s.contains(bytesOf("at-the-last-generation"))

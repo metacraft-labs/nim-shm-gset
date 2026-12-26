@@ -1,0 +1,30 @@
+C final-union-admission-RELAXED-control
+(*
+ * CONTROL for final-union-admission. The same store-buffer shape with the
+ * seq_cst downgraded to release/acquire: the close of admission as a release
+ * store, the raise as a release write, both reads as acquire.
+ *
+ * This must be ALLOWED ("Sometimes") on EVERY model, including x86-TSO: with
+ * these orders the consumer can read a zero count and the producer "alive" in
+ * the same execution, and the admitted element is then published behind a
+ * union that reports itself complete. That is what makes the seq_cst in the
+ * shipped handshake load-bearing.
+ *
+ * EXPECTED: Allowed ("Sometimes") on x86, aarch64 and riscv.
+ *)
+{
+  gone     = 0;
+  inflight = 0;
+}
+
+P0 (atomic_int *gone, atomic_int *inflight) {     /* collectFinal */
+  atomic_store_explicit(gone, 1, memory_order_release);
+  int r1 = atomic_load_explicit(inflight, memory_order_acquire);
+}
+
+P1 (atomic_int *gone, atomic_int *inflight) {     /* admitted insert */
+  atomic_store_explicit(inflight, 1, memory_order_release);
+  int r2 = atomic_load_explicit(gone, memory_order_acquire);
+}
+
+exists (0:r1=0 /\ 1:r2=0)

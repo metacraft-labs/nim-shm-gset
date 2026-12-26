@@ -70,6 +70,37 @@ type
     # Appended so every earlier point keeps its ordinal.
     spChainLockOpened         ## chain-lock descriptor open; about to wait for
                               ## the lock
+    # --- final-union drain seam ---
+    # Fires in `collectFinal`'s drain, each time it finds a live producer or
+    # an insert in flight and is about to wait. It is how a test releases a
+    # paused insert exactly while the consumer is waiting for it. Appended so
+    # every earlier point keeps its ordinal.
+    spFinalDrainPoll      ## admission is closed and the chain is not yet
+                          ## quiescent; about to wait and look again
+    # --- admission seam ---
+    # Fires in an insert that found an empty slot, right after it raised the
+    # chain's in-flight count and before the insert reads the
+    # consumer-liveness token. It is how a test takes the final union exactly
+    # between the two halves of the producer's side of the handshake.
+    # Appended so every earlier point keeps its ordinal.
+    spAfterInFlightRaise  ## counted in flight; about to read the liveness
+                          ## token, then to write
+    # --- generation seams ---
+    # Fire in an insert that found an empty slot under the generation it read:
+    # before it raises the in-flight count, and after its arena reserve has
+    # succeeded but before it writes the record. They are how a test holds an
+    # insert across a recycle of the chain at the two points where it has not
+    # yet been counted, and where it owns arena bytes it has not yet written.
+    # Appended so every earlier point keeps its ordinal.
+    spBeforeInFlightRaise ## found an empty slot; not yet counted in flight
+    spAfterArenaReserve   ## arena bytes reserved; record not yet written
+    # --- admitted seam ---
+    # Fires in a write step that the admission check has let through: counted
+    # in flight, the liveness token read and found live, nothing written yet.
+    # It is how a test holds an admitted write (a slot claim or a loss marker)
+    # while the consumer closes and drains, now that every insert form reads
+    # the token. Appended so every earlier point keeps its ordinal.
+    spAfterAdmission      ## admitted: counted and checked; about to write
 
   ScheduleHook* = proc (point: SchedulePoint) {.gcsafe, raises: [].}
 

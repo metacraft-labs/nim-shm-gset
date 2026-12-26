@@ -54,6 +54,11 @@ task test, "Build + run the nim-shm-gset test suite":
   # cannot be attached, `emOversize` past the cap). These are REQUIRED
   # lossless-capture gates and were reachable from the Justfile only.
   exec "nim c -r " & testFlags & " tests/test_shm_gset_transport.nim"
+  # The final union (`collectFinal`) and its admission handshake.
+  # `-d:shmGSetScheduleHooks` is REQUIRED: every case pauses an insert or the
+  # drain through the schedule hooks, and the file refuses to compile without
+  # the flag rather than run weaker. Must stay in step with the Justfile.
+  exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_shm_gset_final_union.nim"
   exec "nim c -r " & testFlags & " -d:shmGSetScheduleHooks tests/test_generation_publisher.nim"
   exec "nim c -r " & testFlags & " tests/test_producer_policy_word.nim"
   # LF-5 (oversize is not loss): an element larger than a shard's arena is

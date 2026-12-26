@@ -39,14 +39,18 @@ nix develop /path/to/nim-shm-gset --ignore-environment --command \
 
 `core/generation_publisher_driver.c` includes the actual shipped
 `src/shm_gset/generation_publisher.c`; it does not transcribe the algorithm.
-Seven finite workloads cover publication/reader ordering, concurrent publishers,
+Eight finite workloads cover publication/reader ordering, concurrent publishers,
 forced reset, competing storage claims, and both delayed old-generation CAS
 boundaries (an old mark remaining historical and a newer mark resisting an
 old CAS), plus concurrent arm versus publication of the prepared pointers and
-captured generation. Production registration excludes those forced resets;
-the forced workloads test monotonicity and status reporting independently of that
-exclusion. The existing reset model and the real raw/typed-host refusal tests
-cover the unchanged registration/seal handshake.
+captured generation. The liveness token holds the generation it admits, so a
+forced reset arms it for the new generation before committing that generation,
+as `reset` does; the eighth workload checks that a publisher of the old
+generation is refused by a token already armed for the next one. Production
+registration excludes those forced resets; the forced workloads test
+monotonicity and status reporting independently of that exclusion. The existing
+reset model and the real raw/typed-host refusal tests cover the unchanged
+registration/seal handshake.
 
 The runner explicitly selects **RC11** and disables GenMC's automatic model
 detector so it cannot substitute RA on the binding/contention workloads.
@@ -126,10 +130,10 @@ suite now runs NATIVELY ON WINDOWS as well, so the count is per-platform:
 
 | platform | `[OK]` | `[FAILED]` | `[SKIPPED]` | not-applicable |
 |---|---|---|---|---|
-| Linux x86-64 (re-measured 2026-11-29) | 151, of which 3 are `EXPECTED FAILURE` cases | 0 | 0 | 0 |
+| Linux x86-64 (counted 2026-12-12) | 183, of which 2 are `EXPECTED FAILURE` cases (182 measured: the soak's recycle oracle failed in that run, as it does at 432d98f, before any of the final-union changes) | 0 | 0 | 0 |
 | Windows x86-64 (2026-09-14, not re-measured since) | 112 | 0 | 0 | 3 |
 
-Three of the Linux `[OK]` lines are known defects held as strict expected
+Two of the Linux `[OK]` lines are known defects held as strict expected
 failures (`tests/expected_failure.nim`): each asserts the fixed behaviour,
 reports `[OK] EXPECTED FAILURE: <name>` while the defect is present, and
 fails with `UNEXPECTED PASS` once it is fixed.
@@ -280,8 +284,9 @@ Three things this settles that nothing else in the repo did:
    the same C source, the same bug, invisible on the machine this repo is
    developed on. That asymmetry is now demonstrated rather than asserted.
 3. The seal/registry handshake's release/acquire downgrade is allowed on **every
-   model including x86-TSO**, which is why those four accesses (and only those)
-   are `seq_cst`.
+   model including x86-TSO**, which is why those four accesses are `seq_cst`
+   (as are the four of the final union's admission handshake, the same shape:
+   `final-union-admission.litmus`).
 
 These eleven are hand-written, so they were MUTATION-CHECKED rather than
 trusted — each mutation on a scratch copy, none of them shipped:
@@ -571,7 +576,11 @@ The reset/recycling litmus additions, and what each pins:
 | `reset-rearm-publish-RELAXED-control.litmus` | MP, relaxed | Allowed on aarch64/riscv — the shipped release/acquire is load-bearing. |
 | `reset-runid-stamp.litmus` | MP, release→acquire | the alternating runId slot is fully written before the generation that selects it. Forbidden. |
 | `reset-seal-vs-register.litmus` | **SB (Dekker), seq_cst** | reset and an attaching producer cannot both miss each other. Forbidden. |
-| `reset-seal-vs-register-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86** — which is why this pair alone is `seq_cst`. |
+| `reset-seal-vs-register-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86** — which is why this pair is `seq_cst`. |
+| `final-union-admission.litmus` | **SB (Dekker), seq_cst** | `collectFinal` (close admission, then read the in-flight count) and an admitted insert (raise the count, then read the liveness token) cannot both miss each other. Forbidden. |
+| `final-union-admission-RELAXED-control.litmus` | SB, release/acquire | Allowed on **every** model **including x86**: the second `seq_cst` pair, for the same reason as the first. |
+| `stale-inflight-handoff.litmus` | MP, seq_cst read-modify-writes, then two reads | a reserve that sees the in-flight word moved on to a newer generation also sees the older generation's count in the stale word (`raiseInFlight` vs `staleWritersPossible`), so it does not rebase the arena under an insert that read the previous generation. Forbidden. **NOT RUN yet**: added without herd7; the lander runs `just verify-litmus`. |
+| `stale-inflight-handoff-RELAXED-control.litmus` | MP, relaxed | Allowed: the ordering is load-bearing. **NOT RUN yet**, as above. |
 
 The `C` litmus tests encode the exact release→acquire message-passing shape of
 every publish pair: slot publish, arena-offset follow, header-magic attach,

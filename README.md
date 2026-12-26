@@ -13,14 +13,22 @@ A **state-based (convergent) CRDT**: a bounded join-semilattice whose merge is
 order-independent — which is exactly why the shard-and-merge model is correct
 regardless of write order, writer, or duplication.
 
-- **Pure membership.** The only shared-memory mutation is an idempotent
-  *slot-claim* (CAS an empty slot to an element-record offset). There is **no
-  per-element mutable value and no atomic value read-modify-write**, so the
-  lost-update race class does not exist.
-- **Dedup at the source.** Re-observing an element is one CAS that finds it
-  present and returns; the table is bounded by *distinct* elements, not
-  *events*. A probe storm (the same path stat'd thousands of times) collapses,
-  so backpressure never arises — no producer ever blocks, no consumer drains.
+- **Pure membership.** The only shared-memory mutation of the set itself is
+  an idempotent *slot-claim* (CAS an empty slot to an element-record offset).
+  There is **no per-element mutable value**, so the lost-update race class does
+  not exist. The bookkeeping around a claim is counters in shard0's header (the
+  arena bump pointer, the occupancy and loss counters, and the count of inserts
+  in flight that the final union drains), each changed by an atomic
+  read-modify-write.
+- **Dedup at the source.** Re-observing an element is a probe that finds it
+  present and returns without writing anything: no CAS and no counter, so
+  duplicates do not contend. Only a NEW element pays for its claim: the arena
+  reserve and the slot CAS, and two sequentially-consistent CAS on the in-flight
+  count, one header word every producer of the chain shares. The table is
+  bounded by *distinct* elements, not *events*. A probe storm (the same path
+  stat'd thousands of times) collapses, so backpressure never arises — no
+  producer ever blocks, and the consumer never drains a queue (its one wait is
+  `collectFinal`'s, for inserts already in flight).
 - **Lock-free open-addressed hash table**, linear-probe on collision.
 - **File-backed** (one file per shard, `mmap(MAP_SHARED)`): "persists" == "the
   file exists", decoupled from mapping count, surviving producer death and
@@ -42,9 +50,10 @@ regardless of write order, writer, or duplication.
   allocation on insert). A record is reserved before its slot is claimed, so
   arena use is the distinct elements plus the records of inserts that lost the
   slot race to an equal element or died between reserve and publish. Those
-  records are unreachable and are reclaimed by the next reset; an arena that runs
-  out grows the chain like a full table does, and a chain that cannot grow
-  reports saturation.
+  records are unreachable and are reclaimed by the next reset (later, when an
+  insert was still running across that reset: "An insert that spans a reset");
+  an arena that runs out grows the chain like a full table does, and a chain
+  that cannot grow reports saturation.
 - **Single-threaded final merge**: the reader unions all shards into the
   authoritative distinct set. The final union is taken by `collectFinal`
   (see "The final union" below), which first closes admission and waits for
@@ -209,7 +218,7 @@ hand-rolled host that forgets to register its consumer.
 
 ### Header layout revisions
 
-The shard header layout has three revisions, recorded in the magic word
+The shard header layout has four revisions, recorded in the magic word
 (`shardLayoutRevision`):
 
 - **revision 1** — the run identity is part of the shard file NAME, with a
@@ -217,7 +226,19 @@ The shard header layout has three revisions, recorded in the magic word
 - **revision 2** — the run identity moved into a 256-byte header ("`runId` is
   out of the filename"), so the name carries only scoping and staleness;
 - **revision 3** — every slot entry is generation-stamped, which is what makes
-  `reset` O(1) ("Reset and recycling").
+  `reset` O(1) ("Reset and recycling");
+- **revision 4** — the final union ("The final union"): the consumer-liveness
+  token holds the generation it admits instead of 1, and the header gained the
+  count of inserts in flight, the stale in-flight count and the count of
+  refused inserts, in words that were reserved. Sizes and offsets are otherwise
+  unchanged.
+
+A producer and a host built from different revisions refuse each other
+(`afLayoutSkew`) instead of misreading the header: a revision-3 producer would
+take any nonzero token for "alive" and would neither count its writes in flight
+nor be refused after the close. **Rebuild both** when the revision moves; a
+deployment that rebuilds only one side sees every attach refused as a layout
+skew ("Version skew is diagnosable").
 
 The recycling pool (`shm_gset/pool`) is built on revision 3 and does not
 change the layout.
@@ -273,29 +294,40 @@ for v in s.withPrimaryKey(keyBytes):          # the probe run IS the enumeration
 ## API sketch
 
 ```nim
-import shm_gset
+import shm_gset/transport
 
-# CONSUMER (owner): create shard0, register liveness, get the well-known path.
-var s = createSet(dir, runId)          # shard0Cap / shard0ArenaCap optional
-setEnv("REPRO_MONITOR_DEP_SHM", s.path0)
+# CONSUMER (host): create shard0, register liveness, get the well-known path.
+var h = startHost(dir, runId)          # shard0Cap / shard0ArenaCap optional
+setEnv("REPRO_MONITOR_DEP_SHM", h.path0)
 
-# PRODUCER: attach by shard0 path; insert is idempotent + lossless.
-var p = attachSet(path0)
-discard p.insert(elementBytes)         # isInserted | isExists | isSaturated | isUnavailable
+# PRODUCER: attach by shard0 path; emit is idempotent + lossless, and refused
+# (emConsumerGone, counted) once the host has closed admission.
+var p = attachProducer(path0)
+# emInserted | emExists | emSaturated | emConsumerGone | emOversize | emUnavailable
+discard p.emit(elementBytes)
 # From a signal handler, or with no file descriptor left: shard0 only, never
-# grows. A full shard0 bumps the growth-failure counter instead (isSaturated),
+# grows. A full shard0 bumps the growth-failure counter instead (emSaturated),
 # so the element's absence is still signalled.
-discard p.insertNoGrow(lossElementBytes)
+discard p.emitNoGrow(lossElementBytes)
 
 # CONSUMER: the final union (source of truth for the depfile), taken after
 # admission is closed and inserts in flight have drained ("The final union").
-let final = s.collectFinal(drainBound)
+let final = h.collectFinal(drainBound)
 for element in final.elements: ...
-if not final.complete: ...              # a producer may still insert ⇒ mcIncomplete
-echo s.shardCount(), s.growthFailures()  # metrics; growthFailures>0 ⇒ mcIncomplete
-# shardCount is the directory view. Inserts go to insertShardIndex(), which
-# can be one lower; a flattener bounds its range by that, not by shardCount.
+if not final.complete: ...              # still draining, or an emit refused ⇒ mcIncomplete
+echo h.shardCount(), h.growthFailures()  # metrics; growthFailures>0 ⇒ mcIncomplete
+h.finish()                              # mark the consumer gone, then unmap
+# shardCount is the directory view. Inserts go to the core set's
+# insertShardIndex(), which can be one lower; a flattener bounds its range by
+# that, not by shardCount.
 ```
+
+The core set (`import shm_gset`: `createSet`, `attachSet`, `insert`,
+`insertNoGrow`) is the same chain with the same refusal: after the close its
+inserts return `isUnavailable` (see "The final union"). Producers use `emit`
+and `emitNoGrow` for what the transport adds: one `EmitStatus` that tells a
+gone consumer (`emConsumerGone`) from a full chain, and the per-element size
+cap (`emOversize`). Attaching registers a producer either way.
 
 ### The final union
 
@@ -305,19 +337,42 @@ neither the walk nor any loss counter. So the union that is evidence is taken
 by one operation, `collectFinal(bound)`, in three steps:
 
 1. **Close admission.** Mark the consumer gone, so that every insert that
-   starts afterwards fails with `emConsumerGone` instead of succeeding.
+   starts afterwards fails instead of succeeding: `emit` and `emitNoGrow`
+   with `emConsumerGone`, and the core `insert`, `insertNoGrow`,
+   `insertIfConsumerAlive` and `insertNoGrowIfConsumerAlive` with
+   `isUnavailable`.
 2. **Drain.** Wait, up to `bound`, until no insert that started before the
    close is still in flight: the producer registry shows no live producer and
-   the chain's count of inserts in flight, which every insert raises before its
-   reserve and lowers after its publish or failure, is zero.
+   the chain's count of inserts in flight, which every insert that writes
+   raises before its reserve and lowers after its publish or failure (a
+   duplicate writes nothing and is not counted), is zero.
 3. **Union.** Walk every shard once and return the elements, with
    `complete = true`.
 
 If the drain does not finish within `bound` (a producer that is still alive,
 or one the registry does not track), step 3 still runs and returns
 `complete = false`: the caller reports the evidence as incomplete
-(`mcIncomplete`), never as final. An insert that returned `isInserted` is
-therefore in a complete result, and an incomplete result says so.
+(`mcIncomplete`), never as final. An insert refused before the union is
+taken does the same, because its element may be missing from the union. An
+insert that returned `emInserted` or `isInserted` is therefore in a complete
+result, and an incomplete result says so.
+
+The refusal rule is conservative. An insert refused before it looks for its
+element is counted too, so a refused duplicate, an element the union already
+holds, also makes the union incomplete. The rule can only under-claim
+(report a whole union as incomplete), never over-claim (report a union as
+complete when an element is missing).
+
+**Every insert form is refused after the close.** Each one, the core `insert` and
+`insertNoGrow` included, raises the in-flight count and then reads the
+liveness token, both sequentially consistent, while `collectFinal` stores
+"gone" and then reads the count, so one of the two sees the other. A producer
+the registry does not show (a forked child inserting through the handle it
+inherited) is refused like any other once admission is closed. The cost is one
+acquire load per insert, before the probe, and one sequentially consistent
+load per write step, after the raise: a plain load on x86-64, `ldar` on
+AArch64 (the standard C11 mappings,
+<https://www.cl.cam.ac.uk/~pes20/cpp/cpp0xmappings.html>).
 
 ## Reset and recycling
 
@@ -479,11 +534,13 @@ dependencies can never be attributed to another.
 
 ### The quiescence precondition is the crux
 
-Reset is sound only when **no producer can be mid-insert**. A producer sitting
-between its arena reserve and its slot publish when the generation flips would
-land bytes in the recycled set, and they would be attributed to the *next*
+Reset is sound only when **no producer of the finished action can still
+insert**. A producer still attached when the generation flips reads the new
+generation at its next insert, and its element is attributed to the *next*
 action — a wrong dependency set, the cardinal sin this library exists to
-prevent.
+prevent. (An insert already *running* when the generation flips read the old
+generation. It is kept out of the new set without waiting for it: "An insert
+that spans a reset" below.)
 
 The natural quiescence point is "the monitored process tree has fully exited".
 **That must be checked, not assumed.** The orphaned-descendant incident (see
@@ -518,8 +575,9 @@ insert under the new generation. So the check is bracketed by a **seal**. Reset
 stores the seal and then scans the registry; an attaching producer claims its
 registry entry and then reads the seal, backing out if it is set. That is a
 store-buffer (Dekker) shape, and "neither side sees the other" is permitted by
-release/acquire AND by x86-TSO — so those four accesses, and only those four,
-are sequentially consistent. Removing the seal from the model violates the
+release/acquire AND by x86-TSO — so those four accesses are sequentially
+consistent, as are the four of the admission handshake behind the final union,
+the library's other store-buffer pair. Removing the seal from the model violates the
 no-cross-generation-leakage invariant; downgrading it to release/acquire in the
 C11 core reproduces the leak on real x86-64 hardware.
 
@@ -531,8 +589,9 @@ and a test can only observe the states the implementation lets it reach. The
 model found the hole because it explores the interleaving where a producer
 attaches AFTER the check and BEFORE the commit — a window a few instructions
 wide that no functional test would ever have hit, and whose consequence is not a
-crash but a silently wrong dependency set. The seal, the one `seq_cst` pair in
-the library, exists because of a TLC counterexample, not because of a red test.
+crash but a silently wrong dependency set. The seal, the first `seq_cst` pair
+in the library (the second closes admission for the final union), exists
+because of a TLC counterexample, not because of a red test.
 
 ### Ordering and the atomic commit point
 
@@ -542,11 +601,11 @@ becomes visible:
 - **Re-arm the consumer-liveness token.** `markConsumerGone` used to be
   terminal; a recycled chain whose token is still "gone" makes every producer on
   the next action fast-fail with `emConsumerGone` — monitored by nobody,
-  silently. Reset re-arms it and only then publishes the generation, and
-  `consumerAlive` acquire-loads the GENERATION first and the token second, so
-  observing the new generation implies observing the re-armed token. (The
-  transport now also exposes `markConsumerGone` on its own, so an action can be
-  ended without tearing the chain down.)
+  silently. Reset re-arms it with the new generation and only then publishes
+  the generation, and `consumerAlive` acquire-loads the GENERATION first and
+  the token second, so observing the new generation implies observing the
+  re-armed token. (The transport now also exposes `markConsumerGone` on its
+  own, so an action can be ended without tearing the chain down.)
 - **Crash mid-reset must leave the chain fully-old or fully-new**, never half.
   A single release-store of the generation gives that — including for the
   IDENTITY, which is why there are **two runId slots** selected by
@@ -556,6 +615,36 @@ becomes visible:
   window between rewriting it and bumping the generation is a chain whose
   finished action's contents carry the next action's identity.
 - **Wraparound** is refused rather than risked — see above.
+
+### An insert that spans a reset
+
+`reset` refuses while a registered producer is alive, but it does not wait for
+inserts in flight: a producer that died in flight would hold every later reset,
+and an insert through a handle the registry does not show (a fork child's
+inherited copy after its owner detached) is not in the registry anyway. Such
+an insert read the old generation, and it is stopped where it meets the new
+one:
+
+- the liveness token holds the generation it admits (0 once closed), so an
+  insert that read the old generation is refused (`emConsumerGone` or
+  `isUnavailable`; counted under the old generation while the counter words
+  still carry it) once the token has been re-armed for the new one;
+- an insert that finds the count of inserts in flight, the arena's bump
+  pointer or a slot already stamped with a newer generation writes nothing and
+  returns `isUnavailable` (`emConsumerGone` for an emit);
+- an insert that reserved its arena bytes under the old generation may still
+  write them after the commit, so the new generation does not rebase an arena
+  while such an insert may be running: its records go above every byte an
+  older insert holds. The older inserts' count moves to a stale in-flight word
+  when the new generation first raises the count, and the arena is rebased
+  again by the first reserve after they have all finished. A producer that
+  dies in that window never finishes, so the chain stops reclaiming arena
+  space and grows instead; the pool retires a grown chain on release
+  (`maxIdleShards`).
+
+What such an insert published under the old generation reads as empty under
+the new one, and a newer generation takes back any slot it claimed, so the
+next action's union and its lookups never see it.
 
 ### The host-side pool — **landed** (`shm_gset/pool`)
 
@@ -593,7 +682,8 @@ files; the same twelve without it link **48** (`pool_stops_growing_after_warmup`
 asserts both, in the same run, so the saving is a measurement and not a claim).
 
 **The pool owns reset, structurally.** A `SetLease` has no public constructor,
-exposes only the action's READ surface (no `reset`, no `finish`, no
+exposes only the action's read surface plus `collectFinal`, which closes
+admission for that action and drains it (no `reset`, no `finish`, no
 `markConsumerGone`), and cannot be copied (`=copy` is an error, so a lease
 released twice is a compile error rather than two actions sharing one chain).
 `acquire` cuts a lease from an idle chain only when `reset` returned `rsReset`,
@@ -655,12 +745,13 @@ there before use), and the TSAN run is wired into `just test-sanitizers`.
 **Who owns a pooled chain.** A pooled chain is owned, for its whole life, by the
 process that CREATED it, which is always the pool's own process: the pool
 creates every chain it manages and never adopts a foreign `SetHost`, and it is
-not fork-inheritable — `acquire`, `release`, `close` and `destroySetPool`, which
-is **every entry point that mutates anything**, all refuse from any other
-process. There are four, not three: `destroySetPool` was for one round the only
-unguarded one, and since it is the only call that unlinks *unconditionally* that
-made it the most destructive entry point in the module. They refuse in four
-different ways, because they have four different channels to report on:
+not fork-inheritable — `acquire`, `release`, `close`, `destroySetPool` and the
+lease's `collectFinal`, which is **every entry point that mutates anything**,
+all refuse from any other process. There are five: `destroySetPool` was for one
+round the only unguarded one, and since it is the only call that unlinks
+*unconditionally* that made it the most destructive entry point in the module;
+`collectFinal` closes the chain's admission. They refuse in five different
+ways, because they have five different channels to report on:
 
 | call | from a foreign process |
 |---|---|
@@ -668,6 +759,7 @@ different ways, because they have four different channels to report on:
 | `release` | **silent no-op** — it returns `void` and a `SetLease` has no error channel, so the child cannot learn it did nothing. The lease is marked spent and the chain is left alone. |
 | `close` | returns **-1**, distinct from the 0-or-more outstanding-lease count it returns in the owning process, and unlinks nothing. |
 | `destroySetPool` | does **nothing at all** — no close, no sweep, no unlink, no `deinitLock`, no free — and leaves `p` **non-nil**. That is the channel: a destroy in the owning process nils `p`, so `p != nil` after the call is exactly "this process was refused". |
+| `collectFinal` (lease) | closes nothing and returns an **empty** union with `complete = false`, the result's own "not evidence" channel. The parent's producers keep inserting. |
 
 A fork child may not free even its own copy-on-write copy of the pool struct,
 and that was decided rather than allowed. The memory is process-local, so
@@ -677,10 +769,10 @@ three things: `deinitLock` is `pthread_mutex_destroy`, which is undefined on the
 LOCKED mutex a fork from a multi-threaded host can hand the child; nilling `p`
 downgrades the child's next `acquire` from `prForeignProcess` to the misleading
 `prClosed`; and a dangling pointer copy is a worse outcome than a live one. All
-four guards sit **before** the first `withLock` for the same fork-from-a-
+five guards sit **before** the first `withLock` for the same fork-from-a-
 multi-threaded-host reason: a child that reached a `withLock` at all could
 deadlock on a mutex copied in the locked state. That is a statement about those
-four and not about the whole module: `stats`, `idleChains` and `leasedChains`
+five and not about the whole module: `stats`, `idleChains` and `leasedChains`
 are read-only and deliberately unguarded, and they *do* take the lock — so a
 fork child that merely inspects a pool it is forbidden to use can still block on
 it. Read-only, so outside the ownership rule; inside the deadlock hazard, so
@@ -753,7 +845,7 @@ That is now decoupled, ahead of recycling as planned:
 
 ### Version skew is diagnosable
 
-A header layout revision has now moved twice, and the first time it broke
+A header layout revision has now moved three times, and the first time it broke
 SILENTLY: a producer built against the other revision simply reported
 "unavailable", the edge graded `mcIncomplete`, and the dependency set came back
 EMPTY with no error anywhere. Conservative — never a false cache hit — but
