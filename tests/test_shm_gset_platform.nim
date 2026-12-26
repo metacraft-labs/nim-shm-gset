@@ -411,6 +411,29 @@ suite "the boot-identity contract":
     check windowsBootIdFrom(0'i64, 0'u64) != 0'u64
     check windowsBootIdFrom(5'i64, 5'u64) != 0'u64
 
+  test "the Windows fallback boot id agrees between readings a moment apart":
+    # When the query fails, the boot id is the wall clock less the uptime.
+    # The two clocks tick at different granularities (about 15.6 ms each by
+    # default) and a slewed wall clock drifts against the tick count, so the
+    # estimate of the boot instant changes by milliseconds from one reading
+    # to the next; it must be rounded to a minute or two processes of one
+    # boot disagree about it. Readings are modelled as (wall clock, uptime)
+    # pairs for one boot instant, each off by up to 5 ms, taken 300 ms apart.
+    const tick = 10_000'u64                    # 100 ns ticks per millisecond
+    const minute = 60_000'u64 * tick
+    # A boot instant 23.4 s into a minute, so the jitter cannot reach a
+    # boundary: that limit is stated on the function, not tested here.
+    const boot = 134_000_000_000_000_000'u64 div minute * minute + 23_400 * tick
+    let first = windowsFallbackBootIdFrom(boot + 3_600_000 * tick, 3_600_000'u64)
+    check first == (boot div minute * minute or 1'u64)   # rounded down
+    var i = 0'u64
+    for jitterMs in [0'i64, 5, -4, 3, -5, 1, 4]:
+      inc i
+      let upMs = 3_600_000'u64 + 300'u64 * i  # 300 ms later each time
+      let wall = boot + upMs * tick + cast[uint64](jitterMs * int64(tick))
+      check windowsFallbackBootIdFrom(wall, upMs) == first  # PRIMARY ASSERTION
+    check windowsFallbackBootIdFrom(0'u64, 0'u64) != 0'u64  # never zero
+
 suite "the mapping-size contract":
 
   test "a mapping size reaches CreateFileMappingW bit for bit, from 2 GiB up":

@@ -131,6 +131,33 @@ func mappingSizeHalves*(size: int): tuple[high, low: int32] =
   (high: cast[int32](uint32(s shr 32)),
    low: cast[int32](uint32(s and 0xFFFF_FFFF'u64)))
 
+const windowsFallbackGrain* = 60'u64 * 10_000_000'u64
+  ## One minute in 100 ns ticks: the grain the Windows fallback boot id is
+  ## rounded down to.
+
+func windowsFallbackBootIdFrom*(nowFileTime, tickCountMillis: uint64): uint64 =
+  ## The Windows boot identity when `NtQuerySystemInformation` fails: the
+  ## wall clock (a FILETIME, 100 ns ticks) less the uptime from
+  ## `GetTickCount64` (milliseconds), ROUNDED DOWN TO A MINUTE, never zero.
+  ## nim-shm-lease's anchor derives its fallback the same way.
+  ##
+  ## Unrounded, the difference is not one value per boot: the two clocks tick
+  ## at different granularities and a slewed wall clock drifts against the
+  ## tick count, so readings a fraction of a second apart differ by
+  ## milliseconds, and two processes of one boot would disagree about it.
+  ## Rounding makes readings agree while the boot instant they estimate
+  ## stays inside one minute.
+  ##
+  ## LIMIT, not solved here: an estimate within a few milliseconds of a
+  ## minute boundary still rounds differently from one reading to the next,
+  ## and a clock step or a long slew moves the estimate across a boundary.
+  ## Only a host on which the query fails is exposed.
+  ##
+  ## The subtraction wraps (unsigned) only if the uptime exceeds the time
+  ## since 1601, which no real clock reaches.
+  let bootInstant = nowFileTime - tickCountMillis * 10_000'u64
+  ((bootInstant div windowsFallbackGrain) * windowsFallbackGrain) or 1'u64
+
 when defined(windows):
   import std/[os, winlean]
 
@@ -388,19 +415,16 @@ when defined(windows):
     ##
     ## `GetTickCount64` alone is NOT usable: it is a DURATION, so two processes
     ## started a second apart read different values for one boot — the macOS bug
-    ## again. Subtracting it from the wall clock is the fallback below, kept only
-    ## for a host where ntdll's query is unavailable; there a chain is recreated
-    ## more often than it needs to be, which costs a warm-up and never
-    ## correctness.
+    ## again. Subtracting it from the wall clock is the fallback below
+    ## (`windowsFallbackBootIdFrom`, rounded to a minute), kept only for a host
+    ## where ntdll's query is unavailable; there a chain is recreated more
+    ## often than it needs to be, which costs a warm-up and never correctness.
     var info: SystemTimeOfDayInformation
     var retLen: uint32 = 0
     if ntQuerySystemInformation(3'i32, addr info, uint32(sizeof(info)),
         addr retLen) == 0 and info.bootTime != 0:
       return windowsBootIdFrom(info.bootTime, info.bootTimeBias)
-    let ft = uint64(getTime().toWinTime())   # 100 ns ticks, wall clock
-    let up = getTickCount64() * 10_000'u64
-    if ft > up: return (ft - up) or 1'u64
-    (uint64(getTime().toUnix()) or 1'u64)
+    windowsFallbackBootIdFrom(uint64(getTime().toWinTime()), getTickCount64())
 
 elif shmGSetPlatformSupported:
   import std/posix
