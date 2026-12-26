@@ -389,6 +389,48 @@ suite "the boot-identity contract":
     check readFile(f2).strip() == $mine       # PRIMARY ASSERTION
     check bootId() == mine                    # ...and this process has not moved
 
+  test "the Windows boot id does not move when the clock is stepped":
+    # The Windows arm reads `BootTime` and `BootTimeBias` and hands them to
+    # this pure function, so the rule is checked here on every platform. A
+    # clock step of `d` moves `BootTime` by `d` and adds `d` to `BootTimeBias`
+    # (a backward step adds its two's complement); the identity must not see
+    # it. A test cannot step a real clock, so the inputs are the values a step
+    # produces.
+    const boot = 134_000_000_000_000_000'i64   # a FILETIME late in 2025
+    const hour = 36_000_000_000'i64           # one hour in 100 ns ticks
+    let before = windowsBootIdFrom(boot, 0'u64)
+    check before == (uint64(boot) or 1'u64)   # no step yet: BootTime itself
+    for step in [hour, -hour, 7 * hour, -3 * hour, 1'i64, -1'i64]:
+      let bias = cast[uint64](step)
+      check windowsBootIdFrom(boot + step, bias) == before  # PRIMARY ASSERTION
+    # Two steps accumulate in the bias, and cancel the same way.
+    check windowsBootIdFrom(boot + hour - 2 * hour,
+                            cast[uint64](hour) + cast[uint64](-2 * hour)) ==
+          before
+    # Never zero, whatever the inputs.
+    check windowsBootIdFrom(0'i64, 0'u64) != 0'u64
+    check windowsBootIdFrom(5'i64, 5'u64) != 0'u64
+
+suite "the mapping-size contract":
+
+  test "a mapping size reaches CreateFileMappingW bit for bit, from 2 GiB up":
+    # `std/winlean` declares CreateFileMappingW's two size halves as `int32`.
+    # A checked conversion raises `RangeDefect` for a low half of 2^31 or
+    # more, so a shard of 2 GiB to 4 GiB (and the same range above every
+    # 4 GiB) could not be mapped on Windows. The halves are computed by this
+    # pure function, so the rule is checked here on every platform.
+    proc rejoin(h: tuple[high, low: int32]): uint64 =
+      (uint64(cast[uint32](h.high)) shl 32) or uint64(cast[uint32](h.low))
+    check mappingSizeHalves(Sz) == (high: 0'i32, low: int32(Sz))
+    when sizeof(int) >= 8:                     # sizes past 2 GiB need it
+      const gib = 1 shl 30
+      for size in [Sz, 2 * gib - 1, 2 * gib, 3 * gib, 4 * gib - 1, 4 * gib,
+                   4 * gib + 2 * gib + 5, 7 * gib, high(int)]:
+        let h = mappingSizeHalves(size)        # PRIMARY: must not raise
+        check rejoin(h) == uint64(size)        # PRIMARY: nothing lost
+      check mappingSizeHalves(2 * gib) == (high: 0'i32, low: low(int32))
+      check mappingSizeHalves(4 * gib) == (high: 1'i32, low: 0'i32)
+
 suite "the chosen-base contract":
 
   test "a mapping can be forced to a base the caller picked":

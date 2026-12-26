@@ -710,8 +710,10 @@ when shmGSetSupported:
     ## WINDOWS inherits that lesson rather than repeating it: the obvious
     ## primitive there, `GetTickCount64`, is an UPTIME — a duration, not an
     ## identity — so two processes started a second apart read different values
-    ## for the same boot, which is precisely the Darwin defect. The authoritative
-    ## fixed-at-boot FILETIME is used instead. See `platformBootId`.
+    ## for the same boot, which is precisely the Darwin defect. The boot instant
+    ## the kernel records is used instead, less the clock steps it has absorbed
+    ## since (`BootTime - BootTimeBias`), so setting the clock does not move it
+    ## either. See `platformBootId` and `windowsBootIdFrom`.
     ##
     ## The per-OS source lives in `shm_gset/platform`; this proc is the
     ## documented contract it satisfies.
