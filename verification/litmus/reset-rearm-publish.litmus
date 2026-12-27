@@ -1,8 +1,8 @@
 C reset-rearm-publish
 (*
  * nim-shm-gset RESET: consumer-liveness re-arm -> generation publish
- * (src/shm_gset.nim `reset` -> `consumerAlive` / `emit`), design spec
- * io-mon-Lossless-Event-Capture §4.5(a), milestone HM-2.
+ * (src/shm_gset.nim `reset` -> `consumerAlive` / `emit`), verification
+ * obligation (a).
  *
  * The SHIPPED release->acquire pair:
  *   consumer (reset): re-arms the liveness token (ShOffConsumerAlive := 1,

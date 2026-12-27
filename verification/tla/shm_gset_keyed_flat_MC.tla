@@ -1,6 +1,7 @@
 -------------------------- MODULE shm_gset_keyed_flat_MC --------------------------
 (* Finite instance of `shm_gset_keyed` for TLC exercising FLATTENING and         *)
-(* RETIREMENT (spec §6.7) against a CONCURRENT READER.                           *)
+(* RETIREMENT (index rule 5, `tests/ac_index_model.nim`) against a CONCURRENT    *)
+(* READER.                                                                       *)
 (*                                                                              *)
 (* One producer, so this configuration spends its state space on the             *)
 (* flattener/reader interleaving rather than on producer-vs-producer slot races  *)

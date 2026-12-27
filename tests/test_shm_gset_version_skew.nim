@@ -8,14 +8,14 @@
 ## peer and not a stand-in), and every attach goes through the real
 ## `attachSet` / `attachProducer` against real `mmap`ed files.
 ##
-## WHY THIS EXISTS. HM-1 moved the header layout and it broke SILENTLY:
+## WHY THIS EXISTS. Layout revision 2 moved the header and it broke SILENTLY:
 ## `headerValid` accepted only the current magic, so a version-skewed producer's
 ## `attachSet` returned "unavailable", the edge graded `mcIncomplete` by LF-2 and
 ## the dependency set came back EMPTY with no error anywhere. It degrades in the
 ## safe direction — never a false cache hit — but invisibly, and it cost an hour
-## of a reviewer's time presenting as six unrelated red tests. HM-2 moves the
-## layout AGAIN (revision 3, generation-stamped slots), so the same failure
-## recurs unless it is made legible.
+## of a reviewer's time presenting as six unrelated red tests. Reset/recycling
+## moved the layout AGAIN (revision 3, generation-stamped slots), so the same
+## failure recurs unless it is made legible.
 ##
 ## THE THREE SURFACES, and what each one can and cannot see:
 ##
@@ -29,13 +29,14 @@
 ##      the frozen magic at offset 0. Turns "empty dep set" into "the chain is
 ##      revision 2, this build speaks revision 3".
 ##   3. `producerAttaches` — HOST-side, and the only one that can see the
-##      direction that actually bit HM-1. A producer built against an OLDER
-##      layout cannot report anything into a file whose shape it does not know,
-##      so nothing it does is visible to the host. What IS visible is what it
-##      never did: zero successful attaches. `elements == 0 AND attaches == 0`
-##      for an action that spawned processes is the fingerprint of a skewed (or
-##      un-injected) producer; `elements == 0 AND attaches > 0` means the
-##      producers really did attach and really did observe nothing.
+##      direction that actually bit revision 2. A producer built against an
+##      OLDER layout cannot report anything into a file whose shape it does not
+##      know, so nothing it does is visible to the host. What IS visible is what
+##      it never did: zero successful attaches.
+##      `elements == 0 AND attaches == 0` for an action that spawned processes
+##      is the fingerprint of a skewed (or un-injected) producer;
+##      `elements == 0 AND attaches > 0` means the producers really did attach
+##      and really did observe nothing.
 ##
 ## HONEST LIMIT, stated because the alternative is to imply a guarantee that does
 ## not exist: surface 3 is the closest reachable thing to making an OLD build's
@@ -108,9 +109,9 @@ proc runV2Status(args: seq[string]): tuple[output: string; code: int] =
   (outp, code)
 
 proc writeLegacyV1Shard(path: string; boot, ownerPid: uint64) =
-  ## The pre-HM-1 layout as literal bytes: magic revision 1, a 128-byte header,
-  ## slots at 128 and no runId field. Spelled out rather than derived from the
-  ## `ShOff*` constants, which have moved twice.
+  ## The revision-1 layout as literal bytes: magic revision 1, a 128-byte
+  ## header, slots at 128 and no runId field. Spelled out rather than derived
+  ## from the `ShOff*` constants, which have moved twice.
   const
     v1HeaderSize = 128
     cap = 64
@@ -171,17 +172,17 @@ suite "the rev-2 peer is a working producer, not a broken one":
 suite "a header-layout skew is diagnosable":
 
   test "a skewed producer against a CURRENT chain: refused, and the host can tell":
-    # The direction that bit HM-1: an old build, a new chain. The old build can
-    # say nothing into a file it does not understand, so what the host observes
-    # is an empty dependency set — indistinguishable from "the action touched
-    # nothing" until you also look at how many producers ever attached.
+    # The direction that bit revision 2: an old build, a new chain. The old
+    # build can say nothing into a file it does not understand, so what the host
+    # observes is an empty dependency set — indistinguishable from "the action
+    # touched nothing" until you also look at how many producers ever attached.
     let dir = freshDir("oldnew")
     defer: removeDir(dir)
     var host = startHost(dir, "current-run", shard0Cap = 64,
       shard0ArenaCap = 4096)
     check host.available
     check shardLayoutRevision(host.path0) == int(ShmGSetLayoutRevision)
-    check int(ShmGSetLayoutRevision) == 3
+    check int(ShmGSetLayoutRevision) == 4
 
     let (outp, code) = runV2Status(@["produce", host.path0, "old-build-dep"])
     check code == 10                            # PRIMARY ASSERTION: it refused
@@ -206,7 +207,7 @@ suite "a header-layout skew is diagnosable":
 
   test "a current producer against a rev-2 chain reports afLayoutSkew":
     # The mirror direction, and the one a build can actually report on: this
-    # build knows it speaks revision 3 and can see the file says revision 2.
+    # build knows it speaks revision 4 and can see the file says revision 2.
     let dir = freshDir("newold")
     defer: removeDir(dir)
     let path0 = dir / "old.shard0"
@@ -222,6 +223,36 @@ suite "a header-layout skew is diagnosable":
     check p.emit(bytesOf("x")) == emUnavailable # behaviour UNCHANGED
     check shardLayoutRevision(path0) == 2
     check shardLayoutRevision(path0) != int(ShmGSetLayoutRevision)
+    p.detach(); s.detach()
+
+  test "a rev-3 chain is layout skew too, and names its revision":
+    # Revision 4 changed what the liveness token holds (the admitted
+    # generation, not 1) and added the admission counts. A revision-3 host's
+    # chain read by this build, or this build's chain read by a revision-3
+    # producer, would misread both, so the two must refuse each other. This
+    # build's side: a chain whose magic says revision 3 is a layout skew.
+    let dir = freshDir("v3")
+    defer: removeDir(dir)
+    var c = createSet(dir, "edge", "v3-run", shard0Cap = 64,
+      shard0ArenaCap = 4096)
+    check c.available
+    let path0 = c.path0
+    c.detach()
+    var data = readFile(path0)
+    var magic: uint64
+    copyMem(addr magic, addr data[0], 8)
+    check magic == ShmGSetMagic
+    magic = ShmGSetMagicV3
+    copyMem(addr data[0], addr magic, 8)
+    writeFile(path0, data)
+    check shardLayoutRevision(path0) == 3
+    var s = attachSet(path0)
+    check (not s.available)
+    check s.attachFailure == afLayoutSkew       # PRIMARY ASSERTION
+    var p = attachProducer(path0)
+    check (not p.available)
+    check p.attachFailure == afLayoutSkew       # PRIMARY ASSERTION (transport)
+    check p.emit(bytesOf("x")) == emUnavailable
     p.detach(); s.detach()
 
   test "a rev-1 chain is layout skew too, and names its revision":

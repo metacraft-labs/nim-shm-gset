@@ -1,19 +1,19 @@
-## HOST-SIDE RECYCLING POOL (HM-3) — hand an already-grown chain to the next
+## HOST-SIDE RECYCLING POOL — hand an already-grown chain to the next
 ## action instead of calling `createSet`.
 ##
-## `reset` (HM-2) makes recycling POSSIBLE; this makes it HAPPEN. A long-lived
-## host — the build engine once it hosts the monitor in-process — asks the pool
-## for a chain per action and gives it back when the action ends. The first
-## action pays to grow the shards; every later action inherits that capacity, so
+## `reset` makes recycling POSSIBLE; this makes it HAPPEN. A long-lived host —
+## the build engine once it hosts the monitor in-process — asks the pool for a
+## chain per action and gives it back when the action ends. The first action
+## pays to grow the shards; every later action inherits that capacity, so
 ## grow-only becomes an amortisation rather than a per-action cost.
 ##
 ## ===========================================================================
 ## THE POOL OWNS RESET, AND THAT IS STRUCTURAL
 ## ===========================================================================
 ##
-## The milestone's requirement is that *a caller must not be able to acquire a
-## chain that was not reset*, and that this be a property of the shapes rather
-## than of a comment. Four things make it one:
+## The design requirement is that *a caller must not be able to acquire a chain
+## that was not reset*, and that this be a property of the shapes rather than of
+## a comment. Four things make it one:
 ##
 ## 1. `SetLease` has NO public constructor. Its fields are private to this
 ##    module, so `SetLease(host: ...)` does not compile outside it, and the only
@@ -49,7 +49,7 @@
 ## WHO OWNS A POOLED CHAIN (the reaper hazard, decided rather than inherited)
 ## ===========================================================================
 ##
-## HM-2 recorded a hazard for whoever built this: `reset` re-points
+## The reset work recorded a hazard for whoever built this: `reset` re-points
 ## `ShOffConsumerPid` / `ShOffConsumerBoot` at the CALLING process, so a pool
 ## that resets from a different process than the one keeping the chain mapped
 ## "hands the reaper an owner pid that may exit first".
@@ -72,15 +72,16 @@
 ## - The pool creates every chain it manages (`startHost`); it never adopts a
 ##   foreign `SetHost`. So the name-borne owner pid — the only owner identity
 ##   anything actually consults — is the pool's pid from creation to unlink.
-## - The pool is NOT fork-inheritable. `acquire`, `release`, `close` and
-##   `destroySetPool` — EVERY entry point that mutates anything — check
-##   `getpid()` against the pid that created the pool and refuse from any other
-##   process. There are FOUR of them, not three: `destroySetPool` was for one
-##   round the only unguarded one, and being the entry point that UNLINKS
-##   unconditionally that made it the most destructive call in the module. The
-##   list is written out in full here so a fifth cannot be added without
-##   noticing. Each refuses in a DIFFERENT way, because each has a different
-##   channel to report on and a caller has to know which:
+## - The pool is NOT fork-inheritable. `acquire`, `release`, `close`,
+##   `destroySetPool` and the lease's `collectFinal` — EVERY entry point that
+##   mutates anything — check `getpid()` against the pid that created the pool
+##   and refuse from any other process. There are FIVE of them: `destroySetPool`
+##   was for one round the only unguarded one, and being the entry point that
+##   UNLINKS unconditionally that made it the most destructive call in the
+##   module; `collectFinal` closes the chain's admission. The list is written
+##   out in full here so another cannot be added without noticing. Each refuses
+##   in a DIFFERENT way, because each has a different channel to report on and
+##   a caller has to know which:
 ##
 ##   | proc | refusal from a foreign process |
 ##   |---|---|
@@ -88,14 +89,15 @@
 ##   | `release` | SILENT no-op. It returns `void` and `SetLease` carries no error channel, so there is nowhere to report; the lease is marked spent and the chain is left entirely alone. A child cannot learn from the call that it did nothing. |
 ##   | `close`   | returns `-1` (distinct from the 0-or-more outstanding-lease count it returns in the owning process) and unlinks nothing. |
 ##   | `destroySetPool` | does NOTHING — no `close`, no sweep, no unlink, no `deinitLock`, no free — and LEAVES `p` NON-NIL. That is the channel: after a destroy in the OWNING process `p` is nil, so `p != nil` after the call is exactly "this process was refused". A child may not free even its own COW copy; see the proc's doc comment for why that was decided rather than allowed. |
+##   | `collectFinal` (lease) | closes nothing and returns an EMPTY union with `complete = false`, the result's own "not evidence" channel. The parent's producers keep inserting. |
 ##
-##   All four guards are placed BEFORE the first `withLock`, deliberately. A
+##   All five guards are placed BEFORE the first `withLock`, deliberately. A
 ##   `fork()` from a multi-threaded host — which is the shape this pool is built
 ##   for — can copy the pool's mutex in a LOCKED state if another thread held it
 ##   at the instant of the fork, so a child that reached a `withLock` at all
 ##   would deadlock on a lock nobody will ever release.
 ##
-##   READ THAT PRECISELY, because it is a statement about the four MUTATING
+##   READ THAT PRECISELY, because it is a statement about the five MUTATING
 ##   entry points and not about the module. Three exported procs are unguarded
 ##   and DO take the lock: `stats`, `idleChains` and `leasedChains`. They mutate
 ##   nothing and unlink nothing, so they are outside the ownership rule — but
@@ -104,7 +106,7 @@
 ##   recorded rather than fixed: guarding them would mean inventing a return
 ##   value for "you are not the owner" on three procs whose types have no room
 ##   for one (`0` is a legitimate idle count), and a child inspecting a pool it
-##   is forbidden to use is already a caller error. If a fifth MUTATING entry
+##   is forbidden to use is already a caller error. If a sixth MUTATING entry
 ##   point is ever added it belongs in the table above; if one of these three
 ##   ever grows a write, it stops being an exception and needs a guard.
 ##
@@ -136,7 +138,7 @@
 ##
 ## | status                  | policy | why |
 ## |---|---|---|
-## | `rsBusyProducers`       | RETRY, bounded, then retire | transient: it clears when those processes exit, and a dead producer's registry entry is reclaimed by the scan itself. But it is not GUARANTEED to clear — the §4.1 shape is a detached descendant that outlives its root and never exits — so an unbounded retry would wedge the pool on one chain. The refusal count is carried on the idle entry ACROSS acquires, so the retries are spread over real time rather than spun in a microsecond. |
+## | `rsBusyProducers`       | RETRY, bounded, then retire | transient: it clears when those processes exit, and a dead producer's registry entry is reclaimed by the scan itself. But it is not GUARANTEED to clear — the orphaned-descendant shape (README "Design background") is a detached descendant that outlives its root and never exits — so an unbounded retry would wedge the pool on one chain. The refusal count is carried on the idle entry ACROSS acquires, so the retries are spread over real time rather than spun in a microsecond. |
 ## | `rsProducersUntracked`  | RETIRE | the chain never learned those pids, so if one died without detaching the count never falls again. It CAN clear (if they all detach cleanly), so retiring costs at most one chain's capacity — against a chain that quietly stops recycling forever. |
 ## | `rsGenerationExhausted` | RETIRE | permanent by construction. |
 ## | `rsUnavailable`         | RETIRE | the chain is not usable any more. |
@@ -148,15 +150,29 @@
 ## which is alive by construction — so a retired chain that was merely unmapped
 ## would sit on disk for the whole life of the host. That is the 61 GiB failure
 ## in miniature. Unlinking is safe even for a chain retired while a producer is
-## still attached: `release` marks the consumer gone before the chain ever
-## becomes retirable, so `emit` fast-fails with `emConsumerGone` and no pooled
-## chain can accept an insert (or therefore grow a new shard file) while it is
-## condemned; a producer that still holds a mapping keeps a valid one by POSIX
-## inode refcounting and reads bytes nobody will ever attribute to anything.
-## (That "release marks the consumer gone first" premise is not taken on trust:
-## `release_marks_the_consumer_gone_for_a_late_producer` asserts it against a
-## real producer still attached across the release, including that the condemned
-## chain cannot link a new shard file.)
+## still attached, and it takes two mechanisms, not one:
+##
+## - `release` marks the consumer gone before the chain ever becomes retirable,
+##   so an `emit` that STARTS after it fast-fails with `emConsumerGone`. That is
+##   asserted against a real producer still attached across the release, in
+##   `release_marks_the_consumer_gone_for_a_late_producer` and
+##   `a producer that emits after a retiring release links no shard`.
+## - That check runs once, at the start of `emit`, so it does not fence an
+##   insert already past it, which may be about to grow the chain. Linking a
+##   shard and retiring a chain are therefore SERIALIZED under the chain lock
+##   (`lockChain`: an advisory lock on a descriptor of shard0, which a process's
+##   death releases). A producer re-reads, inside that lock, that the chain is
+##   not retired before it links; `retireLocked` marks the chain retired and
+##   then unlinks inside the same lock. So a shard is either linked before the
+##   unlink walk, which then removes it, or not linked at all. Asserted in
+##   `a producer that is growing the chain when it is retired leaves no shard`
+##   (a real producer parked before the lock across the release: it links
+##   nothing) and `retirement waits for a producer that is linking a shard,
+##   then removes it` (parked inside the lock: the release waits for the link,
+##   then unlinks the new shard with the rest).
+##
+## A producer that still holds a mapping keeps a valid one by POSIX inode
+## refcounting and reads bytes nobody will ever attribute to anything.
 ##
 ## ===========================================================================
 ## SHUTDOWN, AND WHAT EACH HALF OF IT GUARANTEES
@@ -179,11 +195,11 @@
 ## shard files for as long as the pool object lives, and `close` will keep
 ## telling you so.
 
-import std/[locks, os, strutils]
+import std/[locks, os, strutils, times]
 import ../shm_gset
 import ./transport
 
-export transport.SetHost, transport.ResetStatus
+export transport.SetHost, transport.ResetStatus, transport.FinalUnion
 
 type
   PoolRefusal* = enum
@@ -205,11 +221,13 @@ type
     rrGenerationExhausted  ## `rsGenerationExhausted`
     rrUnavailable          ## `rsUnavailable` / `rsNotConsumer`
     rrIdleOverflow         ## released into a full idle list (`maxIdle`)
+    rrGrown                ## released with more shards than `maxIdleShards`:
+                           ## a grown chain is not kept warm
     rrPoolClosed           ## `close`
 
   PoolStats* = object
     ## Observable pool behaviour. `createdChains` versus `recycledAcquires` is
-    ## the metric the whole milestone exists to move: after warmup every acquire
+    ## the metric the whole pool exists to move: after warmup every acquire
     ## should be a recycle and `createdChains` should stop rising.
     acquires*: int            ## leases handed out
     createdChains*: int       ## acquires that had to CREATE a chain
@@ -263,6 +281,8 @@ type
     dir, appId: string
     shard0Cap, shard0ArenaCap: int
     maxIdle: int
+    maxIdleShards: int
+    chainBudgetBytes: uint64
     busyRetryBudget: int
     idle: seq[PooledChain]
     leasedNow: int
@@ -347,7 +367,8 @@ proc `=copy`*(dst: var SetLease; src: SetLease) {.error:
 
 proc newSetPool*(dir: string; appId = "io-mon"; shard0Cap = 1024;
     shard0ArenaCap = 256 * 1024; maxIdle = 8;
-    busyRetryBudget = 3): SetPool =
+    busyRetryBudget = 3; maxIdleShards = 1;
+    chainBudgetBytes = 0'u64): SetPool =
   ## A pool over `dir`, scoped to `appId` (which is what the cross-restart
   ## reaper uses to avoid touching another app's segments).
   ##
@@ -355,6 +376,15 @@ proc newSetPool*(dir: string; appId = "io-mon"; shard0Cap = 1024;
   ## amortisation costs. `busyRetryBudget` is how many consecutive
   ## `rsBusyProducers` refusals a chain may accumulate, across acquires, before
   ## it is retired instead of retried.
+  ##
+  ## `maxIdleShards` (default 1): a chain released with more shards than this
+  ## is retired (`rrGrown`) instead of kept warm. Reset keeps a chain's shards,
+  ## so a pool that kept a runaway action's grown chain idle would hold it
+  ## resident for the life of the process; what the pool amortises is creating
+  ## shard0. 0 keeps every chain regardless of size (the old behaviour).
+  ##
+  ## `chainBudgetBytes` is given to every chain the pool creates (see
+  ## `createSetT`); 0 = none.
   ##
   ## The object is allocated with `allocShared0` rather than `new`, so passing
   ## the pool to another thread copies a pointer and touches no reference count
@@ -369,6 +399,8 @@ proc newSetPool*(dir: string; appId = "io-mon"; shard0Cap = 1024;
   result.shard0Cap = shard0Cap
   result.shard0ArenaCap = shard0ArenaCap
   result.maxIdle = max(maxIdle, 0)
+  result.maxIdleShards = max(maxIdleShards, 0)
+  result.chainBudgetBytes = chainBudgetBytes
   result.busyRetryBudget = max(busyRetryBudget, 1)
 
 proc ownsThisProcess*(p: SetPool): bool =
@@ -409,9 +441,20 @@ proc retireLocked(p: SetPool; pc: var PooledChain; why: RetireReason) =
   ## momentarily in neither the idle list nor a lease — which is exactly the
   ## "leaked segment" state `ChainAccounting` forbids in the TLA+ model — and
   ## the cost is a handful of syscalls, not I/O proportional to anything.
+  ##
+  ## The mark and the unlink walk run under the CHAIN LOCK (`lockChain`), the
+  ## same lock a producer holds while it re-reads the mark and links a new
+  ## shard. A producer that is part-way through growing the chain therefore
+  ## either linked before this walk, which then removes its shard with the
+  ## rest, or finds the chain retired and links nothing. Without the lock a
+  ## shard linked just behind the walk would stay on disk for the life of the
+  ## host, since the reaper never collects a chain whose owner is alive.
   let path0 = pc.host.path0
+  let lk = lockChain(path0)
+  pc.host.markRetired()     # no producer links a shard from here on
   pc.host.finish()          # mark the consumer gone, then unmap
   unlinkChain(path0)        # ...and do NOT wait for a reaper that cannot fire
+  unlockChain(lk)
   inc p.stats.retired[why]
   var keep: seq[string]
   for c in p.created:
@@ -514,12 +557,14 @@ proc acquire*(p: SetPool; runId: string): SetLease =
   # non-atomic counters, is precisely the race `SetPoolObj` documents.
   var dir, appId: string
   var cap0, arena0: int
+  var chainBudget: uint64
   withLock p.lock:
     dir = p.dir
     appId = p.appId
     cap0 = p.shard0Cap
     arena0 = p.shard0ArenaCap
-  var h = startHost(dir, runId, appId, cap0, arena0)
+    chainBudget = p.chainBudgetBytes
+  var h = startHost(dir, runId, appId, cap0, arena0, chainBudget)
   if not h.available:
     return refusedLease(prCreateFailed)
   withLock p.lock:
@@ -550,7 +595,7 @@ proc release*(l: var SetLease) =
   ## `SetLease` has no error channel — so unlike `acquire` (`prForeignProcess`),
   ## `close` (`-1`) and `destroySetPool` (leaves `p` non-nil), a child cannot
   ## learn from the call that it did nothing. `release` is the ONLY one of the
-  ## four with no channel at all. The lease is still marked spent, so the child
+  ## five with no channel at all. The lease is still marked spent, so the child
   ## cannot retry.
   ##
   ## A lease that is DROPPED rather than released is not covered by any of this:
@@ -566,11 +611,15 @@ proc release*(l: var SetLease) =
   l.host.markConsumerGone()
   var pc = PooledChain(genAtRelease: l.host.generation, busyRefusals: 0)
   pc.host = move(l.host)
+  # Counted outside the lock: it reads the chain's own header, not the pool.
+  let shards = pc.host.shardCount()
   withLock p.lock:
     inc p.stats.releases
     dec p.leasedNow
     if p.closed:
       p.retireLocked(pc, rrPoolClosed)
+    elif p.maxIdleShards > 0 and shards > p.maxIdleShards:
+      p.retireLocked(pc, rrGrown)
     elif p.idle.len >= p.maxIdle:
       p.retireLocked(pc, rrIdleOverflow)
     else:
@@ -581,7 +630,9 @@ proc release*(l: var SetLease) =
 # Deliberately partial: everything an ACTION needs to read its evidence, and
 # nothing that recycles, ends or tears down the chain. `reset`, `finish` and
 # `markConsumerGone` are the pool's, which is what "the pool owns reset" means
-# in the type system rather than in a comment.
+# in the type system rather than in a comment. `collectFinal` closes admission,
+# because that is how the evidence is taken, and neither recycles nor tears
+# down anything; `release` still ends the action.
 
 proc available*(l: SetLease): bool = l.live
 proc refusal*(l: SetLease): PoolRefusal = l.why
@@ -601,8 +652,29 @@ proc producerAttaches*(l: SetLease): uint64 =
   if l.live: l.host.producerAttaches else: 0'u64
 
 iterator items*(l: var SetLease): seq[byte] =
+  ## Not the action's evidence while a producer may still be attached; that is
+  ## `collectFinal`'s union.
   if l.live:
     for e in l.host.items: yield e
+
+proc collectFinal*(l: var SetLease; bound: Duration): FinalUnion =
+  ## The action's evidence: `transport.collectFinal` on the leased chain. It
+  ## closes admission (a producer of this action that emits afterwards gets
+  ## `emConsumerGone`), drains for up to `bound` (no live producer in the
+  ## registry, no insert in flight) and then walks every shard once;
+  ## `complete` is false when the drain did not finish or an emit was refused
+  ## (its element may be missing). Call it before `release`, which ends the
+  ## action.
+  ##
+  ## OWNER-ONLY, the fifth entry point in the header's table. Closing admission
+  ## mutates the chain: from a fork child holding an inherited lease it would
+  ## mark the consumer gone on the chain the PARENT is still serving an action
+  ## with, as a child's `release` would. From a foreign process it closes
+  ## nothing and returns an empty result with `complete = false`; so does a
+  ## spent or refused lease.
+  if not l.live or l.pool == nil or not l.pool.ownsThisProcess():
+    return FinalUnion(complete: false)
+  l.host.collectFinal(bound)
 
 proc snapshot*(l: var SetLease): seq[seq[byte]] =
   if l.live: l.host.snapshot() else: @[]
@@ -707,7 +779,7 @@ proc destroySetPool*(p: var SetPool) =
   ##
   ## So: nothing happens and `p` STAYS NON-NIL. Unlike `release`, that is not
   ## silent — `p != nil` after the call is the refusal, and it is the fourth of
-  ## the four distinct refusal channels tabulated in this module's header.
+  ## the five distinct refusal channels tabulated in this module's header.
   ##
   ## FINAL SWEEP. `close` refuses to unlink while a lease is outstanding — it
   ## cannot tell a lease that was dropped from one an action is still writing

@@ -1,6 +1,6 @@
 ------------------------------ MODULE shm_gset_pool ------------------------------
 (***************************************************************************)
-(* TLA+ model of the HOST-SIDE RECYCLING POOL (HM-3), `src/shm_gset/pool.nim`.*)
+(* TLA+ model of the HOST-SIDE RECYCLING POOL, `src/shm_gset/pool.nim`.      *)
 (*                                                                          *)
 (* WHY THIS EXISTS, and what it is NOT. The pool adds no new SHARED-MEMORY  *)
 (* protocol: the only segment operations it performs are `createSet`,       *)
@@ -41,18 +41,18 @@
 (*     THIS module is about what the pool does with the answer.              *)
 (*                                                                          *)
 (* WHAT IS *NOT* MODELLED, AND HAS ALREADY COST A REGRESSION. This module has *)
-(* exactly ONE process in it. There is no second process, no `fork`, and no    *)
-(* `destroySetPool` — the shutdown half here is `close` and `retire` only. So  *)
-(* the pool's OWNERSHIP rule (a pooled chain belongs to the process that       *)
-(* CREATED it, and `acquire` / `release` / `close` / `destroySetPool` all      *)
-(* refuse from any other process) is outside this model's scope entirely and   *)
-(* cannot be checked here. That is not hypothetical: in the round where the    *)
-(* `created` sweep moved into `destroySetPool` without its `getpid()` guard, a *)
-(* fork child unlinked its PARENT's live chain, and TLC stayed green the whole *)
-(* time because nothing here could go red. The only guards on that rule are    *)
-(* the two Nim fork tests in `tests/test_shm_gset_pool.nim`. IF THE GUARD LIST *)
-(* IN pool.nim GROWS, THE TEST LIST MUST GROW WITH IT — this model will not    *)
-(* notice.                                                                    *)
+(* exactly ONE process in it. There is no second process, no `fork`, and no   *)
+(* `destroySetPool` — the shutdown half here is `close` and `retire` only. So *)
+(* the pool's OWNERSHIP rule (a pooled chain belongs to the process that      *)
+(* CREATED it, and `acquire` / `release` / `close` / `destroySetPool` and the *)
+(* lease's `collectFinal` all refuse from any other process) is outside this  *)
+(* model's scope entirely and cannot be checked here. That is not             *)
+(* hypothetical: in the round where the `created` sweep moved into            *)
+(* `destroySetPool` without its `getpid()` guard, a fork child unlinked its   *)
+(* PARENT's live chain, and TLC stayed green the whole time because nothing   *)
+(* here could go red. The only guards on that rule are the two Nim fork tests *)
+(* in `tests/test_shm_gset_pool.nim`. IF THE GUARD LIST IN pool.nim GROWS,    *)
+(* THE TEST LIST MUST GROW WITH IT — this model will not notice.              *)
 (*                                                                          *)
 (* THE THREE TEETH. Each mechanism can be switched off from this same module *)
 (* so the resulting violation can be observed rather than asserted:          *)
@@ -148,8 +148,9 @@ WAcquireIdle(w, c) ==
     /\ UNCHANGED << lastRel, cbusy, cuntracked, wrounds >>
 
 \* rsBusyProducers: TRANSIENT. Count it and put the chain back; retire only
-\* when the budget is exhausted, because a producer that never exits (the §4.1
-\* detached-descendant shape) would otherwise wedge the pool on this chain.
+\* when the budget is exhausted, because a producer that never exits (the
+\* orphaned-descendant shape of README "Design background") would otherwise
+\* wedge the pool on this chain.
 WRefuseBusy(w, c) ==
     /\ WantsWork(w)
     /\ cstate[c] = "idle"

@@ -52,8 +52,11 @@ proc main() =
 
   # (1) the ordinary lifecycle: several actions, all released, closed cleanly.
   block:
+    # 60 elements grow the 32-slot shard0, and a grown chain is retired on
+    # release by default; `maxIdleShards = 0` keeps it idle, so the idle seq
+    # this block checks really holds a chain.
     var p = newSetPool(dir, "io-mon", shard0Cap = 32, shard0ArenaCap = 1024,
-      maxIdle = 4)
+      maxIdle = 4, maxIdleShards = 0)
     for r in 0 ..< 6:
       var l = p.acquire("vg-" & $r)
       doAssert l.available

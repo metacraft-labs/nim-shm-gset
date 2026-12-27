@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build and run every CDSChecker artifact, and CHECK the verdicts (design spec
-# §4.5(a)). CDSChecker comes from this repo's pinned flake; see ../README.md.
+# Build and run every CDSChecker artifact, and CHECK the verdicts (verification
+# obligation (a), ../../README.md). CDSChecker comes from this repo's pinned
+# flake; see ../README.md.
 #
 #   just verify-cdschecker
 #

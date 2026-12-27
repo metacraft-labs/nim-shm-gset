@@ -1,12 +1,12 @@
 C arena-offset-follow
 (*
- * nim-shm-gset arena-offset publish->follow (design spec §4.5(a)). The slot does
- * not hold the record inline; it holds an OFFSET, and the reader must FOLLOW it
- * to two separate record fields (fp at +0, len at +8) written before publish.
- * This pins that an ACQUIRE load on the slot (not merely a data/consume
- * dependency) is what orders the subsequent, differently-addressed record
- * reads — the shipped code uses loadU64Acquire on the slot AND on the record
- * fields (entryMatches).
+ * nim-shm-gset arena-offset publish->follow (verification obligation (a)). The
+ * slot does not hold the record inline; it holds an OFFSET, and the reader must
+ * FOLLOW it to two separate record fields (fp at +0, len at +8) written before
+ * publish. This pins that an ACQUIRE load on the slot (not merely a
+ * data/consume dependency) is what orders the subsequent, differently-addressed
+ * record reads — the shipped code uses loadU64Acquire on the slot AND on the
+ * record fields (entryMatches).
  *
  * MP with two payload words behind the published offset. Forbidden: the offset
  * is observed but either payload word is stale.

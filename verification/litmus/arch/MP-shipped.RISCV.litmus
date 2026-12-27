@@ -1,6 +1,7 @@
 RISCV shm-gset-MP-shipped
 (*
- * RISC-V leg of the nim-shm-gset publish->follow pairs (design spec §4.5(a)).
+ * RISC-V leg of the nim-shm-gset publish->follow pairs (verification
+ * obligation (a), top-level README).
  * See MP-shipped.AArch64.litmus for why the per-architecture files exist at all.
  *
  * LOWERING. RISC-V's RVWMO lowers the shipped C11 orders to explicit fences:

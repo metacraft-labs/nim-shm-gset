@@ -12,9 +12,9 @@
 ## ============================================================================
 ##
 ## The durability contract is "PERSISTS == THE FILE EXISTS", decoupled from the
-## mapping count (design spec §4.3.2). On POSIX that is free: `unlink` drops the
-## name while every existing mapping stays live and coherent, and `rename` is
-## atomic.
+## mapping count (README "Cross-OS lifetime"). On POSIX that is free: `unlink`
+## drops the name while every existing mapping stays live and coherent, and
+## `rename` is atomic.
 ##
 ## Win32 is widely believed to forbid this — "you cannot delete or rename over a
 ## file while a view of it is mapped". That is TRUE ONLY IF SOME OPENER WITHHELD
@@ -64,9 +64,11 @@
 ## `link(tmp, final)` (exclusive publish)      `CreateHardLinkW`, else `MoveFileExW`
 ## `unlink(p)`                                 `DeleteFileW(p)`
 ## `flock(fd, LOCK_EX|LOCK_NB)`                `LockFileEx(EXCLUSIVE|FAIL_IMMEDIATELY)`
+## `flock(fd, LOCK_EX)` (chain lock)           `LockFileEx(EXCLUSIVE)`, a byte past EOF
 ## `kill(pid, 0)` / `ESRCH`                    `OpenProcess` + `WaitForSingleObject(h, 0)`
 ## `sched_yield()`                             `SwitchToThread()`
-## `/proc/sys/kernel/random/boot_id`           `NtQuerySystemInformation` `BootTime`
+## `/proc/sys/kernel/random/boot_id`           `NtQuerySystemInformation`
+##                                               `BootTime - BootTimeBias`
 ## ==========================================  ==========================================
 ##
 ## The SECTION handle (`CreateFileMappingW`) is deliberately not kept: Win32
@@ -90,6 +92,71 @@ when shmGSetPlatformSupported:
 
   proc `==`*(a, b: ShmFile): bool {.borrow.}
   proc isValid*(f: ShmFile): bool {.inline.} = f != InvalidShmFile
+
+# --- the two Windows decisions, as pure functions -----------------------------
+#
+# Both are plain arithmetic over values the Windows arm reads from the OS, so
+# they live outside it: a test on any platform can reach them, and the Windows
+# arm only reads the inputs and calls them.
+
+func windowsBootIdFrom*(bootTime: int64; bootTimeBias: uint64): uint64 =
+  ## The Windows boot identity from two fields of
+  ## `SYSTEM_TIMEOFDAY_INFORMATION` (`NtQuerySystemInformation` class 3):
+  ## `BootTime - BootTimeBias`, never zero.
+  ##
+  ## The kernel shifts `BootTime` by every step applied to the system clock
+  ## and adds the same step to `BootTimeBias`, so `BootTime` alone moves when
+  ## the clock is set, and a process that reads it after a step disagrees with
+  ## one that read it before: the live chain then reads as made on another
+  ## boot. The difference is the boot instant as first recorded, which
+  ## nothing within a boot moves. nim-shm-lease derives its Windows boot id
+  ## the same way.
+  ##
+  ## The arithmetic wraps (unsigned): a step backwards adds its two's
+  ## complement to the bias, and the wrap cancels in the difference. `or 1`
+  ## keeps the value nonzero, as on every platform.
+  (cast[uint64](bootTime) - bootTimeBias) or 1'u64
+
+func mappingSizeHalves*(size: int): tuple[high, low: int32] =
+  ## A mapping size as the two 32-bit halves `CreateFileMappingW` takes
+  ## (`dwMaximumSizeHigh`, `dwMaximumSizeLow`), each passed bit for bit.
+  ##
+  ## `std/winlean` declares those parameters as `int32`, and a Nim conversion
+  ## to `int32` is checked: a low half of 2^31 or more (a size from 2 GiB up to
+  ## 4 GiB, and the same range above every 4 GiB) would raise `RangeDefect`
+  ## instead of being mapped. Each half is therefore reinterpreted, not
+  ## converted. See
+  ## https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw
+  let s = uint64(size)
+  (high: cast[int32](uint32(s shr 32)),
+   low: cast[int32](uint32(s and 0xFFFF_FFFF'u64)))
+
+const windowsFallbackGrain* = 60'u64 * 10_000_000'u64
+  ## One minute in 100 ns ticks: the grain the Windows fallback boot id is
+  ## rounded down to.
+
+func windowsFallbackBootIdFrom*(nowFileTime, tickCountMillis: uint64): uint64 =
+  ## The Windows boot identity when `NtQuerySystemInformation` fails: the
+  ## wall clock (a FILETIME, 100 ns ticks) less the uptime from
+  ## `GetTickCount64` (milliseconds), ROUNDED DOWN TO A MINUTE, never zero.
+  ## nim-shm-lease's anchor derives its fallback the same way.
+  ##
+  ## Unrounded, the difference is not one value per boot: the two clocks tick
+  ## at different granularities and a slewed wall clock drifts against the
+  ## tick count, so readings a fraction of a second apart differ by
+  ## milliseconds, and two processes of one boot would disagree about it.
+  ## Rounding makes readings agree while the boot instant they estimate
+  ## stays inside one minute.
+  ##
+  ## LIMIT, not solved here: an estimate within a few milliseconds of a
+  ## minute boundary still rounds differently from one reading to the next,
+  ## and a clock step or a long slew moves the estimate across a boundary.
+  ## Only a host on which the query fails is exposed.
+  ##
+  ## The subtraction wraps (unsigned) only if the uptime exceeds the time
+  ## since 1601, which no real clock reaches.
+  let bootInstant = nowFileTime - tickCountMillis * 10_000'u64
+  ((bootInstant div windowsFallbackGrain) * windowsFallbackGrain) or 1'u64
 
 when defined(windows):
   import std/[os, winlean]
@@ -196,8 +263,9 @@ when defined(windows):
     ## be on the 64 KiB ALLOCATION GRANULARITY, where POSIX needs only page
     ## alignment — see `mapBaseAlignment`, which lets the test pick a legal
     ## address on either platform instead of hard-coding a POSIX-legal one.
+    let halves = mappingSizeHalves(size)
     let m = createFileMappingW(Handle(f), nil, PAGE_READWRITE,
-      int32(uint64(size) shr 32), int32(uint64(size) and 0xFFFF_FFFF'u64), nil)
+      halves.high, halves.low, nil)
     if m == Handle(0): return nil
     result = mapViewOfFileEx(m, FILE_MAP_RW, 0, 0, WinSizeT(size), want)
     # The view holds its own reference to the section and to the file, so the
@@ -263,6 +331,25 @@ when defined(windows):
     var ov: array[4, uint64]
     unlockFileEx(Handle(f), 0, -1, -1, addr ov) != 0
 
+  const ChainLockOffset = 0x7FFF_FFFF_0000_0000'u64
+    ## The byte `lockChainExclusive` locks: far past the end of any shard, so
+    ## the MANDATORY Win32 lock never refuses a read of the header or the data.
+    ## It lies inside the reaper's whole-file range, so the two still exclude
+    ## each other, as the two `flock`s do on POSIX.
+
+  proc lockChainExclusive*(f: ShmFile): bool =
+    ## Blocking `flock(fd, LOCK_EX)`, held for a few syscalls only: around
+    ## linking a new shard, and around retiring the chain. Released when the
+    ## handle closes, so also when its holder dies.
+    var ov: array[4, uint64]     # OVERLAPPED; [2] is Offset | OffsetHigh << 32
+    ov[2] = ChainLockOffset
+    lockFileEx(Handle(f), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, addr ov) != 0
+
+  proc unlockChainExclusive*(f: ShmFile) =
+    var ov: array[4, uint64]
+    ov[2] = ChainLockOffset
+    discard unlockFileEx(Handle(f), 0, 1, 0, addr ov)
+
   # --- processes ------------------------------------------------------------
 
   proc processAlive*(pid: uint64): bool =
@@ -318,26 +405,26 @@ when defined(windows):
     ## a live chain stale and the set silently read empty — is the exact failure
     ## this avoids on Windows.
     ##
-    ## `NtQuerySystemInformation(SystemTimeOfDayInformation).BootTime` is the
-    ## authoritative Win32 answer: a 100 ns FILETIME fixed at boot, the value the
-    ## system's own uptime is derived from. Measured constant across repeated
-    ## processes seconds apart; the wall clock is not.
+    ## `NtQuerySystemInformation(SystemTimeOfDayInformation)` is the
+    ## authoritative Win32 answer: `BootTime` is a 100 ns FILETIME of the boot
+    ## instant, measured constant across repeated processes seconds apart, and
+    ## `BootTimeBias` is the sum of the clock steps applied since, which
+    ## `BootTime` also absorbs. Their difference (`windowsBootIdFrom`) is the
+    ## one value a clock step cannot move. The class needs no privilege, so
+    ## every account on the host computes the same value.
     ##
     ## `GetTickCount64` alone is NOT usable: it is a DURATION, so two processes
     ## started a second apart read different values for one boot — the macOS bug
-    ## again. Subtracting it from the wall clock is the fallback below, kept only
-    ## for a host where ntdll's query is unavailable; there a chain is recreated
-    ## more often than it needs to be, which costs a warm-up and never
-    ## correctness.
+    ## again. Subtracting it from the wall clock is the fallback below
+    ## (`windowsFallbackBootIdFrom`, rounded to a minute), kept only for a host
+    ## where ntdll's query is unavailable; there a chain is recreated more
+    ## often than it needs to be, which costs a warm-up and never correctness.
     var info: SystemTimeOfDayInformation
     var retLen: uint32 = 0
     if ntQuerySystemInformation(3'i32, addr info, uint32(sizeof(info)),
         addr retLen) == 0 and info.bootTime != 0:
-      return uint64(info.bootTime) or 1'u64
-    let ft = uint64(getTime().toWinTime())   # 100 ns ticks, wall clock
-    let up = getTickCount64() * 10_000'u64
-    if ft > up: return (ft - up) or 1'u64
-    (uint64(getTime().toUnix()) or 1'u64)
+      return windowsBootIdFrom(info.bootTime, info.bootTimeBias)
+    windowsFallbackBootIdFrom(uint64(getTime().toWinTime()), getTickCount64())
 
 elif shmGSetPlatformSupported:
   import std/posix
@@ -357,11 +444,43 @@ elif shmGSetPlatformSupported:
   proc openNewExclusive*(path: string): ShmFile =
     ShmFile(open(path.cstring, O_RDWR or O_CREAT or O_EXCL, 0o600))
 
+  proc openRegular(path: string; access: cint): ShmFile =
+    ## Open an EXISTING file by name only if it is a regular file.
+    ##
+    ## The files this library opens by name sit in a directory the processes
+    ## it serves can write to (io-mon keeps the set's shards in a monitored
+    ## command's capture directory), so the name may hold anything they put
+    ## there. A read-only open of a FIFO with no writer does not return
+    ## (POSIX `open(2)`, `O_NONBLOCK`:
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html),
+    ## which left a grower blocked for ever in `lockChain`. So the open is
+    ## non-blocking, and anything `fstat` on the open descriptor does not call
+    ## a regular file is closed and refused (`InvalidShmFile`); callers
+    ## already handle a failed open (the chain is gone, the shard missing or
+    ## unusable). `O_NONBLOCK` changes nothing for a regular file: reads,
+    ## `mmap` and `flock` behave as before (`flock` waits only without
+    ## `LOCK_NB`, whatever the descriptor's flags).
+    ##
+    ## A symbolic link is still followed. The check is on what the open
+    ## reached, so a link to a FIFO is refused like the FIFO itself, while a
+    ## link to a real shard still attaches: io-mon names a chain through such
+    ## a link in a test of its forged-pin defence, where the producer must
+    ## reach the host's set so that its records are graded there.
+    let fd = open(path.cstring, access or O_NONBLOCK)
+    if fd < 0:
+      return InvalidShmFile
+    var st: Stat
+    if fstat(fd, st) != 0 or not S_ISREG(st.st_mode):
+      discard close(fd)
+      errno = ENOENT
+      return InvalidShmFile
+    ShmFile(fd)
+
   proc openReadWrite*(path: string): ShmFile =
-    ShmFile(open(path.cstring, O_RDWR))
+    openRegular(path, O_RDWR)
 
   proc openReadOnly*(path: string): ShmFile =
-    ShmFile(open(path.cstring, O_RDONLY))
+    openRegular(path, O_RDONLY)
 
   proc closeFile*(f: ShmFile) =
     if f.isValid: discard close(cint(f))
@@ -430,6 +549,19 @@ elif shmGSetPlatformSupported:
 
   proc unlockExclusive*(f: ShmFile): bool {.discardable.} =
     flockRaw(cint(f), LOCK_UN) == 0
+
+  proc lockChainExclusive*(f: ShmFile): bool =
+    ## Blocking `flock(fd, LOCK_EX)`, held for a few syscalls only: around
+    ## linking a new shard, and around retiring the chain. `flock` belongs to
+    ## the open file description, so two descriptors opened separately exclude
+    ## each other even inside one process, and the kernel drops the lock when
+    ## the descriptor closes, so also when its holder dies.
+    while true:
+      if flockRaw(cint(f), LOCK_EX) == 0: return true
+      if errno != EINTR: return false
+
+  proc unlockChainExclusive*(f: ShmFile) =
+    discard flockRaw(cint(f), LOCK_UN)
 
   proc processAlive*(pid: uint64): bool =
     if pid == 0: return false

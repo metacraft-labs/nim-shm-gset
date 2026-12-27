@@ -1,8 +1,9 @@
 /*
  * shm_gset_core.c — the extracted C11 atomics core of nim-shm-gset, for stateless
- * model checking under weak memory (design spec io-mon-Lossless-Event-Capture
- * §4.5(a)). It reproduces, with the SAME memory orders as src/shm_gset.nim, the
- * four load-bearing atomic sites on a deliberately tiny forced-collision table:
+ * model checking under weak memory (verification obligation (a) in the
+ * top-level README). It reproduces, with the SAME memory orders as
+ * src/shm_gset.nim, the four load-bearing atomic sites on a deliberately tiny
+ * forced-collision table:
  *
  *   1. slot-claim       CAS 0 -> arena-offset, ACQ_REL      (insertIntoShard)
  *   2. arena reserve     fetch_add SEQ_CST                   (fetchAddU64 ArenaUsed)

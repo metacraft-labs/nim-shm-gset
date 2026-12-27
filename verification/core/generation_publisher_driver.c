@@ -31,6 +31,8 @@ static void prepare(shm_gset_prepared_generation_publisher *s) {
 static void forced_reset(int point) {
     if (point != 1) return;
     shm_gset_publisher_test_hook = 0;
+    /* As reset does: arm the token for the new generation, then commit it. */
+    __atomic_store_n(&alive, 2, __ATOMIC_RELEASE);
     __atomic_store_n(&generation, 2, __ATOMIC_RELEASE);
 #if CASE == 5
     prepare(&second);
@@ -65,8 +67,9 @@ static void *right(void *unused) {
 #elif CASE == 2
     /* Deliberately bypass registration to test monotonicity under forced reset.
      * Production attachment owns the registry/seal exclusion, covered by the
-     * existing reset model and real raw/typed-host refusal tests. */
-    __atomic_store_n(&alive, 1, __ATOMIC_RELAXED);
+     * existing reset model and real raw/typed-host refusal tests. The token
+     * holds the generation it admits, so the reset arms it for 2 first. */
+    __atomic_store_n(&alive, 2, __ATOMIC_RELAXED);
     __atomic_store_n(&generation, 2, __ATOMIC_RELEASE);
     prepare(&second);
     outcomes[1] = shm_gset_publish_prepared_generation(&second);
@@ -120,6 +123,13 @@ int main(void) {
     else
         assert(shm_gset_publish_prepared_generation(&first) == SHM_GSET_ALREADY_PUBLISHED);
     assert(word == 1);
+#elif CASE == 7
+    /* A reset arms the token for the next generation before it commits that
+     * generation. A publisher of the old one that still reads the old
+     * generation must not take the re-armed token as its own consumer. */
+    __atomic_store_n(&alive, 2, __ATOMIC_RELEASE);
+    assert(shm_gset_publish_prepared_generation(&first) == SHM_GSET_CONSUMER_GONE); /* ORACLE: rearmed_token_refuses_old_generation */
+    assert(word == 0);
 #endif
     shm_gset_publisher_disarm(&first);
     assert(shm_gset_publish_prepared_generation(&first) == SHM_GSET_UNAVAILABLE); /* ORACLE: closed_storage_unavailable */

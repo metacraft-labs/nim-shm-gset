@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # rr chaos-mode record + deterministic replay of the multi-process fork oracle
-# (design spec §4.5(f)). rr serialises the whole process tree onto a single core
-# and, in chaos mode (`-h`), randomises the scheduler to surface rare
-# interleavings a native run would take ages to hit; every recorded run still
-# asserts the ground-truth oracle `snapshot == union(intended)` internally, and
-# one trace is then replayed deterministically to prove reproducibility.
+# (verification obligation (f), top-level README). rr serialises the whole
+# process tree onto a single core and, in chaos mode (`-h`), randomises the
+# scheduler to surface rare interleavings a native run would take ages to hit;
+# every recorded run still asserts the ground-truth oracle
+# `snapshot == union(intended)` internally, and one trace is then replayed
+# deterministically to prove reproducibility.
 #
 # rr needs a hardware CPU-cycle performance counter. On Intel hybrid (P/E-core)
 # parts rr's PMU probe fails unless the tracee is pinned to a single core, so we

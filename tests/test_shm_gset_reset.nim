@@ -1,4 +1,4 @@
-## RESET / RECYCLING suite (HM-2) — the generation-stamped, quiescence-checked
+## RESET / RECYCLING suite — the generation-stamped, quiescence-checked
 ## `reset` that turns a grown chain into a fresh empty set.
 ##
 ## NOTHING HERE IS MOCKED. Every case runs against real shard files in a real
@@ -22,10 +22,10 @@
 ##      dependency set, the cardinal sin the whole library exists to prevent.
 ##   2. `reset_refuses_with_a_live_producer` — a producer between its arena
 ##      reserve and its slot publish when the generation flips would land bytes
-##      in the recycled set. The §4.1 incident was a detached descendant that
-##      outlived its root and kept producing, so that exact shape is one of the
-##      cases here. The test asserts the refusal FIRES, not that the
-##      precondition is documented.
+##      in the recycled set. The orphaned-descendant incident (README "Design
+##      background") was a detached descendant that outlived its root and
+##      kept producing, so that exact shape is one of the cases here. The test
+##      asserts the refusal FIRES, not that the precondition is documented.
 ##   3. `reset_rearms_consumer_liveness` — `markConsumerGone` used to be
 ##      terminal. A recycled chain whose token is still "gone" makes every
 ##      producer of the NEXT action fast-fail with `emConsumerGone` — monitored
@@ -51,11 +51,13 @@
 ##   * a producer the registry could not track, which must refuse with a
 ##     DIFFERENT status because that refusal may be permanent.
 
-import std/[algorithm, monotimes, os, sets, strutils, times, unittest]
+import std/[algorithm, monotimes, os, osproc, sequtils, sets, strutils, tables,
+  times, unittest]
 import shm_gset
 import shm_gset/transport
 import shm_gset/platform
 import ./xproc
+import ./expected_failure
 
 when not defined(windows):
   # For the cases that are ABOUT POSIX process semantics and say so: the
@@ -146,6 +148,15 @@ proc attachProbe(args: seq[string]) =
   if ok: pr.detach()
   exitChild(if ok: 0 elif f == afRecycling: 20 else: 21)
 
+proc publishPid(pidFile: string) =
+  ## Write this process's pid so that the file APPEARS complete: the parent waits
+  ## for `pidFile` to exist and then parses it, so a plain `writeFile` (create,
+  ## then write) let it read an empty file in between ("invalid unsigned
+  ## integer"). Written beside it and renamed into place, it exists only whole.
+  let tmp = pidFile & ".tmp"
+  writeFile(tmp, $ownPid())
+  moveFile(tmp, pidFile)
+
 proc neverDetachingProducer(args: seq[string]) =
   ## Attach, emit, publish this process's pid, and then NEVER detach — the
   ## registry entry this leaves behind is what the caller kills and then expects
@@ -155,14 +166,15 @@ proc neverDetachingProducer(args: seq[string]) =
   var pr = attachProducer(path0)
   if not pr.available: exitChild(2)
   discard pr.emit(bytesOf("half-written"))
-  try: writeFile(pidFile, $ownPid())
+  try: publishPid(pidFile)
   except CatchableError: exitChild(4)
   while true: os.sleep(60_000)           # never detaches
 
 proc detachedDescendant(args: seq[string]) =
-  ## The GRANDCHILD of the §4.1 shape: a producer that outlives the process that
-  ## started it. It attaches, emits, announces its pid, and holds the attach open
-  ## until told to go.
+  ## The GRANDCHILD of the orphaned-descendant shape (README "Design
+  ## background"): a producer that outlives the process that started it. It
+  ## attaches, emits, announces its pid, and holds the attach open until told to
+  ## go.
   let
     path0 = args[0]
     pidFile = args[1]
@@ -171,16 +183,17 @@ proc detachedDescendant(args: seq[string]) =
   if not pr.available: exitChild(2)
   if pr.emit(bytesOf("from-detached-descendant")) notin {emInserted, emExists}:
     exitChild(3)
-  try: writeFile(pidFile, $ownPid())
+  try: publishPid(pidFile)
   except CatchableError: exitChild(4)
   while not fileExists(goFile): os.sleep(5)
   pr.detach()
   exitChild(0)
 
 proc detachedRoot(args: seq[string]) =
-  ## The INTERMEDIATE of the §4.1 shape: start the real producer and exit
-  ## immediately, so that producer outlives its root and no lifecycle signal the
-  ## original process can observe says it is still there. The registry does.
+  ## The INTERMEDIATE of the orphaned-descendant shape: start the real producer
+  ## and exit immediately, so that producer outlives its root and no lifecycle
+  ## signal the original process can observe says it is still there. The
+  ## registry does.
   ##
   ## On POSIX it also leaves this process's session first, so the grandchild is
   ## reparented away entirely rather than merely orphaned. Windows has no
@@ -291,6 +304,134 @@ when defined(windows):
   registerChildRole("committingResetter", committingResetter)
 
 xprocChildEntry()
+
+# --- pid reuse while an attacher's dead-entry scan is paused ---------------
+#
+# The scenario runs in a process of its own, re-executed under
+# `unshare -Ur --pid --fork --mount-proc --propagation slave`: inside a new
+# pid namespace, writing `ns_last_pid` chooses the next pid, so the reuse is
+# real and needs no wrap-around. It prints `KEY=VALUE` lines, and the unittest
+# case below asserts on them. Linux only, because no other platform lets a test
+# choose a pid.
+
+when defined(linux):
+  const PidReuseFlag = "--pid-reuse-scenario"
+
+  var
+    gReuse, gHookFired, gInHook: bool
+    gPath0, gFixtureErr: string
+    gDeadPid, gReusePid: Pid
+    gReleaseFd: cint = -1
+
+  proc registryEntries(path0: string): seq[uint64] =
+    for i in 0 ..< MaxRegisteredProducers:
+      result.add headerU64(path0, ShOffProducers + i * 8)
+
+  proc reuseHook(point: SchedulePoint) {.gcsafe, raises: [].} =
+    ## Fires once, in attacher S's dead-entry scan, after S judged the dead
+    ## pid's entry dead and before its CAS. With `gReuse` it does what the rest
+    ## of the system may do in that window: a second attacher clears the entry,
+    ## takes it and detaches, and the OS gives the dead pid to a new producer P,
+    ## which registers in the freed entry.
+    if point != spBeforeDeadProducerClear or gInHook or gHookFired: return
+    {.gcsafe.}:
+      gInHook = true
+      gHookFired = true
+      if gReuse:
+        try:
+          var second = attachSet(gPath0)
+          if not second.available: gFixtureErr.add "second-attach;"
+          second.detach()
+          writeFile("/proc/sys/kernel/ns_last_pid", $(int(gDeadPid) - 1))
+          var ready, release: array[2, cint]
+          if pipe(ready) != 0 or pipe(release) != 0:
+            gFixtureErr.add "pipe;"
+          let pid = fork()
+          if pid == 0:
+            discard posix.close(ready[0])
+            discard posix.close(release[1])
+            var pr = attachSet(gPath0)
+            var b = (if pr.available: 'y' else: 'n')
+            discard posix.write(ready[1], addr b, 1)
+            var x: char
+            discard posix.read(release[0], addr x, 1)  # until the parent closes
+            pr.detach()
+            quitChild(0)
+          discard posix.close(ready[1])
+          discard posix.close(release[0])
+          gReusePid = pid
+          gReleaseFd = release[1]
+          var b: char
+          if posix.read(ready[0], addr b, 1) != 1 or b != 'y':
+            gFixtureErr.add "P-attach;"
+          discard posix.close(ready[0])
+        except CatchableError, Defect:
+          gFixtureErr.add getCurrentExceptionMsg() & ";"
+      gInHook = false
+
+  proc pidReuseScenario(dir: string; reuse: bool) =
+    proc put(k, v: string) = echo k, "=", v
+    var host = createSet(dir, "io-mon", "run", shard0Cap = 64,
+      shard0ArenaCap = 4096)
+    gPath0 = host.path0
+    # D: a producer that attaches and dies without detaching, then is reaped,
+    # so its pid is free and its registry entry holds a dead pid.
+    let d = fork()
+    if d == 0:
+      var pr = attachSet(gPath0)
+      quitChild(if pr.available: 0 else: 2)
+    var st: cint
+    discard waitpid(d, st, 0)
+    gDeadPid = d
+    put "D_EXIT", $WEXITSTATUS(st)
+    put "D_PID", $d
+    # Fill every other entry with live producers (this process), so the next
+    # attacher finds the registry full and runs the dead-entry scan.
+    var fill: seq[ShmGSet]
+    for i in 0 ..< MaxRegisteredProducers - 1: fill.add attachSet(gPath0)
+    let before = registryEntries(gPath0)
+    put "FULL_BEFORE", $(before.allIt(it != 0'u64))
+    put "D_ENTRY_BEFORE", $(uint64(d) in before)
+    gReuse = reuse
+    setScheduleHook(reuseHook)
+    var s = attachSet(gPath0)                  # S
+    setScheduleHook(nil)
+    put "S_AVAILABLE", $s.available
+    put "HOOK_FIRED", $gHookFired
+    put "FIXTURE_ERR", gFixtureErr
+    put "P_PID", $gReusePid
+    let after = registryEntries(gPath0)
+    put "P_REGISTERED", $(gReusePid != 0 and uint64(gReusePid) in after)
+    put "D_ENTRY_AFTER", $(uint64(d) in after)
+    put "ATTACHED", $host.attachedProducers
+    # Every producer of this process detaches; only P, if any, is left.
+    for f in fill.mitems: f.detach()
+    s.detach()
+    put "RESET", $host.reset("next")
+    if gReleaseFd >= 0:
+      discard posix.close(gReleaseFd)
+      var pst: cint
+      discard waitpid(gReusePid, pst, 0)
+    host.detach()
+
+  if paramCount() >= 3 and paramStr(1) == PidReuseFlag:
+    pidReuseScenario(paramStr(2), paramStr(3) == "reuse")
+    quit(0)
+
+  proc runPidReuse(dir, mode: string): Table[string, string] =
+    # `slave`, because unshare's default is `private`: a private copy of a mount
+    # stays when the host unmounts it, and keeps that file system in use until
+    # the scenario ends. In a slave namespace an unmount of a shared host mount
+    # arrives here too, and the /proc mounted here does not reach the host.
+    let (output, code) = execCmdEx(quoteShellCommand(["unshare", "-Ur",
+      "--pid", "--fork", "--mount-proc", "--propagation", "slave",
+      getAppFilename(), PidReuseFlag, dir, mode]))
+    result["EXIT"] = $code
+    for line in output.splitLines:
+      let eq = line.find('=')
+      if eq > 0: result[line[0 ..< eq]] = line[eq + 1 .. ^1]
+    echo "    [pid-reuse scenario, ", mode, "] ",
+      output.strip.splitLines.join("  ")
 
 proc waitGone(pid: uint64; timeoutMs = 5000) =
   ## Poll until `pid` is really gone. It is a DESCENDANT, not a child — it was
@@ -515,11 +656,11 @@ suite "reset REFUSES unless the chain is quiescent":
     host.detach()
 
   test "reset_refuses_for_a_detached_descendant_that_outlived_its_root":
-    # The §4.1 shape, and the reason the chain carries its own producer registry
-    # instead of trusting "the monitored tree exited": a producer that outlives
-    # the process that started it. The intermediate exits immediately, so no
-    # lifecycle signal THIS process can observe says the producer is still
-    # there. The registry does.
+    # The orphaned-descendant shape (README "Design background"), and the reason
+    # the chain carries its own producer registry instead of trusting "the
+    # monitored tree exited": a producer that outlives the process that started
+    # it. The intermediate exits immediately, so no lifecycle signal THIS
+    # process can observe says the producer is still there. The registry does.
     #
     # This used to be the second half of the case above. It is a test in its own
     # right because it asserts a different thing — a detached DESCENDANT, not an
@@ -698,8 +839,8 @@ suite "reset REFUSES unless the chain is quiescent":
     # without detaching), which makes it a different situation from a merely
     # busy chain: a pool must retire the chain rather than retry it. Reporting
     # both as `rsBusyProducers` would hide a chain that silently stopped
-    # recycling forever — the exact class of invisible degradation this
-    # milestone is cleaning up.
+    # recycling forever — the exact class of invisible degradation the
+    # quiescence check exists to remove.
     let dir = freshDir("overflow")
     defer: removeDir(dir)
     var host = createSet(dir, "io-mon", "run-1", shard0Cap = 32,
@@ -769,10 +910,15 @@ suite "reset REFUSES unless the chain is quiescent":
     # counter there directly rather than reasoning about it.
     let dir = freshDir("wrap")
     defer: removeDir(dir)
-    var s = createSet(dir, "io-mon", "last", shard0Cap = 32,
+    var s = createSet(dir, "io-mon", "first", shard0Cap = 32,
       shard0ArenaCap = 1024)
     check s.available
-    s.forceGenerationForTest(MaxGeneration)
+    # Reach the last generation by a real reset from the one before it, so
+    # the liveness token is armed for it as for any generation: forcing the
+    # generation word alone would leave the token on generation 1, and every
+    # insert is refused when the token does not admit its generation.
+    s.forceGenerationForTest(MaxGeneration - 1)
+    check s.reset("last") == rsReset
     check s.generation == MaxGeneration
     check s.insert(bytesOf("at-the-last-generation")) == isInserted
     check s.contains(bytesOf("at-the-last-generation"))
@@ -886,8 +1032,8 @@ suite "reset is constant time":
     check big.snapshot().len == 0
     check big.shardCount() == shards
 
-    # CORROBORATING measurement (the milestone's "measured against a chain grown
-    # to several shards vs a fresh one"). The bound is deliberately loose — the
+    # CORROBORATING measurement (the design's "measured against a chain grown to
+    # several shards vs a fresh one"). The bound is deliberately loose — the
     # structural assertions above carry the teeth; this only has to catch an
     # implementation whose cost tracks capacity, which for this workload is a
     # ~700 KiB memset per reset against a fixed handful of stores.
@@ -1110,5 +1256,54 @@ suite "recycle soak":
     check maxShards >= 4                        # the chain really did grow
     host.assertNoAbsolutePointers()
     host.detach()
+
+
+suite "an attacher's dead-entry scan and pid reuse":
+  when not defined(linux):
+    notApplicableHere("a scanner that pauses on a dead pid clears it when nothing reused it",
+      "the case drives pid reuse deterministically by writing ns_last_pid " &
+      "inside a new Linux pid namespace; no other platform lets a test " &
+      "choose the next pid.")
+    notApplicableHere("a scanner that pauses on a dead pid cannot clear a live producer that reused it",
+      "as above: deterministic pid reuse needs a Linux pid namespace.")
+  else:
+    test "a scanner that pauses on a dead pid clears it when nothing reused it":
+      # CONTROL: the same schedule with nothing done in the window. S clears
+      # the dead entry and takes it, which must still happen after the fix.
+      let dir = freshDir("pidreuse-control")
+      defer: removeDir(dir)
+      let o = runPidReuse(dir, "control")
+      check o.getOrDefault("EXIT") == "0"
+      check o.getOrDefault("D_EXIT") == "0"
+      check o.getOrDefault("FULL_BEFORE") == "true"
+      check o.getOrDefault("D_ENTRY_BEFORE") == "true"
+      check o.getOrDefault("HOOK_FIRED") == "true"
+      check o.getOrDefault("FIXTURE_ERR") == ""
+      check o.getOrDefault("S_AVAILABLE") == "true"
+      check o.getOrDefault("D_ENTRY_AFTER") == "false"
+      check o.getOrDefault("ATTACHED") == $MaxRegisteredProducers
+      check o.getOrDefault("RESET") == $rsReset
+
+    expectedFailure "a scanner that pauses on a dead pid cannot clear a live producer that reused it":
+      let dir = freshDir("pidreuse")
+      defer: removeDir(dir)
+      let o = runPidReuse(dir, "reuse")
+      # Fixture: the registry was full with one dead entry, S paused on it,
+      # and P really was given the dead pid and attached in the window.
+      check o.getOrDefault("EXIT") == "0"
+      check o.getOrDefault("D_EXIT") == "0"
+      check o.getOrDefault("FULL_BEFORE") == "true"
+      check o.getOrDefault("D_ENTRY_BEFORE") == "true"
+      check o.getOrDefault("HOOK_FIRED") == "true"
+      check o.getOrDefault("FIXTURE_ERR") == ""
+      check o.getOrDefault("S_AVAILABLE") == "true"
+      check o.getOrDefault("P_PID") == o.getOrDefault("D_PID")
+      # P is attached and alive: its entry survives S's clear, it is counted
+      # (127 fill producers + S + P), and reset refuses while it lives.
+      checkFixed(o.getOrDefault("P_REGISTERED") == "true")
+      checkFixed(o.getOrDefault("ATTACHED") == $(MaxRegisteredProducers + 1))
+      checkFixed(o.getOrDefault("RESET") == $rsBusyProducers)
+
+reportExpectedFailures()
 
 reportNotApplicable()

@@ -1,4 +1,4 @@
-## A STANDALONE nim-shm-gset producer/writer speaking the **rev-2** (HM-1)
+## A STANDALONE nim-shm-gset producer/writer speaking the **rev-2**
 ## on-disk header layout — the layout this library used before slots became
 ## generation-stamped.
 ##

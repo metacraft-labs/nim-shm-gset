@@ -1,3 +1,8 @@
+# Compiled test programs have no extension on POSIX; the sources (.nim, .sh) do.
+# Keep these two lines first: a later rule such as *.exe must still win.
+tests/test_*
+!tests/test_*.*
+
 # Nim build artifacts
 nimcache/
 # Per-checkout nimcache (config.nims): every Nim compile in this checkout
@@ -8,6 +13,7 @@ nimcache/
 tests/test_shm_gset
 tests/test_shm_gset_hooks
 tests/test_shm_gset_transport
+tests/test_shm_gset_final_union
 tests/test_generation_publisher
 tests/test_shm_gset_lf5
 tests/test_shm_gset_reaper_identity
@@ -21,6 +27,8 @@ tests/test_shm_gset_keyed
 tests/test_shm_gset_keyed_concurrency
 tests/test_shm_gset_pool
 tests/test_nimcache_is_worktree_local
+tests/test_producer_policy_word
+tests/test_shm_gset_platform
 tests/helpers/lease_copy_probe
 tests/helpers/publisher_copy_probe
 tests/helpers/pool_lifecycle_probe

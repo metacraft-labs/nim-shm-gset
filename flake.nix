@@ -1,11 +1,11 @@
 {
-  description = "nim-shm-gset plus the pinned formal / weak-memory verification toolchain required by design spec section 4.5";
+  description = "nim-shm-gset plus the pinned formal / weak-memory verification toolchain its verification obligations require";
 
   # PINNED, deliberately. This repo's product is verification EVIDENCE, so the
   # tools that produce it must not be resolved through the mutable system flake
   # registry (`nix shell nixpkgs#...`), which points at whatever the machine
-  # happened to sync last. This revision is the one every §4.5 result currently
-  # recorded in verification/README.md was produced against.
+  # happened to sync last. This revision is the one every verification result
+  # currently recorded in verification/README.md was produced against.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/0c88e1f2bdb93d5999019e99cb0e61e1fe2af4c5";
 
   # SECOND pin, for ONE package. Nidhugg refuses to even OFFER its ARM memory
@@ -180,7 +180,8 @@
           # before running a single iteration. gcc 15's runtime handles it. The
           # workspace's ambient toolchain is also gcc 15, so this keeps the
           # flake and the ambient shell producing the same result rather than
-          # the flake silently losing the TSAN leg of §4.5(g).
+          # the flake silently losing the TSAN leg of verification obligation
+          # (g) (README "Verification obligations").
           default =
             (pkgs.mkShell.override {
               stdenv = if pkgs.stdenv.hostPlatform.isLinux then pkgs.gcc15Stdenv else pkgs.stdenv;
@@ -196,7 +197,7 @@
                   # that ships nim, nimsuggest, nimpretty, nimgrep and testament,
                   # but NOT nimble. This repo has two test runners — the Justfile
                   # `test` recipe and the `test` task in shm_gset.nimble — and the
-                  # campaign's own rule is that a required test must not be
+                  # repo's own rule is that a required test must not be
                   # reachable from one runner only. That rule could not be CHECKED
                   # here: nimble was in neither the workspace shell nor this flake,
                   # so `nimble test` exited 127 and the nimble task had only ever
@@ -209,7 +210,7 @@
                   # also work when no interpreter is inherited from the host.
                   pkgs.perl
 
-                  # §4.5(a) formal tier.
+                  # Formal tier, verification obligation (a).
                   pkgs.tlaplus # tlc, tlasany, pcal
 
                 ]

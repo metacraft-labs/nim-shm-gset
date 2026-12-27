@@ -1,4 +1,4 @@
-## LF-5 (oversize is not loss) for the SET (design spec §4.4a, LF-5).
+## LF-5 (oversize is not loss) for the SET (README "Requirement labels").
 ##
 ## Two asserting proofs:
 ##   1. An element LARGER than a shard's arena is captured by GROWTH — the set

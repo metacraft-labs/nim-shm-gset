@@ -8,11 +8,12 @@
 ## list instead of each being described in its own terms.
 ##
 ## The sharp one is the durability contract, "PERSISTS == THE FILE EXISTS",
-## decoupled from the mapping count (design spec §4.3.2). On POSIX it is free.
-## Win32 is widely believed to forbid it outright — "you cannot delete or rename
-## over a file while a view of it is mapped" — and that belief is why the port
-## was expected to need a weaker guarantee. It is wrong: the restriction belongs
-## to the SHARE MODE, not to the mapping, and `FILE_SHARE_DELETE` removes it.
+## decoupled from the mapping count (README "Cross-OS lifetime"). On POSIX it
+## is free. Win32 is widely believed to forbid it outright — "you cannot delete
+## or rename over a file while a view of it is mapped" — and that belief is why
+## the port was expected to need a weaker guarantee. It is wrong: the
+## restriction belongs to the SHARE MODE, not to the mapping, and
+## `FILE_SHARE_DELETE` removes it.
 ## `a mapped view stays coherent after the name is unlinked` below is the same
 ## test on both platforms and passes on both, which is what lets the contract be
 ## met identically rather than reinterpreted.
@@ -160,8 +161,8 @@ suite "the mapping contract":
     closeFile(g)
 
   test "two independent views of one file are coherent at different bases":
-    # The primitive-level statement of position independence (design spec
-    # §4.5(b)): the segment may land anywhere, so nothing in it may be an
+    # The primitive-level statement of position independence (verification
+    # obligation (b)): the segment may land anywhere, so nothing in it may be an
     # absolute address.
     let dir = freshDir("twoviews")
     defer: removeDir(dir)
@@ -388,13 +389,78 @@ suite "the boot-identity contract":
     check readFile(f2).strip() == $mine       # PRIMARY ASSERTION
     check bootId() == mine                    # ...and this process has not moved
 
+  test "the Windows boot id does not move when the clock is stepped":
+    # The Windows arm reads `BootTime` and `BootTimeBias` and hands them to
+    # this pure function, so the rule is checked here on every platform. A
+    # clock step of `d` moves `BootTime` by `d` and adds `d` to `BootTimeBias`
+    # (a backward step adds its two's complement); the identity must not see
+    # it. A test cannot step a real clock, so the inputs are the values a step
+    # produces.
+    const boot = 134_000_000_000_000_000'i64   # a FILETIME late in 2025
+    const hour = 36_000_000_000'i64           # one hour in 100 ns ticks
+    let before = windowsBootIdFrom(boot, 0'u64)
+    check before == (uint64(boot) or 1'u64)   # no step yet: BootTime itself
+    for step in [hour, -hour, 7 * hour, -3 * hour, 1'i64, -1'i64]:
+      let bias = cast[uint64](step)
+      check windowsBootIdFrom(boot + step, bias) == before  # PRIMARY ASSERTION
+    # Two steps accumulate in the bias, and cancel the same way.
+    check windowsBootIdFrom(boot + hour - 2 * hour,
+                            cast[uint64](hour) + cast[uint64](-2 * hour)) ==
+          before
+    # Never zero, whatever the inputs.
+    check windowsBootIdFrom(0'i64, 0'u64) != 0'u64
+    check windowsBootIdFrom(5'i64, 5'u64) != 0'u64
+
+  test "the Windows fallback boot id agrees between readings a moment apart":
+    # When the query fails, the boot id is the wall clock less the uptime.
+    # The two clocks tick at different granularities (about 15.6 ms each by
+    # default) and a slewed wall clock drifts against the tick count, so the
+    # estimate of the boot instant changes by milliseconds from one reading
+    # to the next; it must be rounded to a minute or two processes of one
+    # boot disagree about it. Readings are modelled as (wall clock, uptime)
+    # pairs for one boot instant, each off by up to 5 ms, taken 300 ms apart.
+    const tick = 10_000'u64                    # 100 ns ticks per millisecond
+    const minute = 60_000'u64 * tick
+    # A boot instant 23.4 s into a minute, so the jitter cannot reach a
+    # boundary: that limit is stated on the function, not tested here.
+    const boot = 134_000_000_000_000_000'u64 div minute * minute + 23_400 * tick
+    let first = windowsFallbackBootIdFrom(boot + 3_600_000 * tick, 3_600_000'u64)
+    check first == (boot div minute * minute or 1'u64)   # rounded down
+    var i = 0'u64
+    for jitterMs in [0'i64, 5, -4, 3, -5, 1, 4]:
+      inc i
+      let upMs = 3_600_000'u64 + 300'u64 * i  # 300 ms later each time
+      let wall = boot + upMs * tick + cast[uint64](jitterMs * int64(tick))
+      check windowsFallbackBootIdFrom(wall, upMs) == first  # PRIMARY ASSERTION
+    check windowsFallbackBootIdFrom(0'u64, 0'u64) != 0'u64  # never zero
+
+suite "the mapping-size contract":
+
+  test "a mapping size reaches CreateFileMappingW bit for bit, from 2 GiB up":
+    # `std/winlean` declares CreateFileMappingW's two size halves as `int32`.
+    # A checked conversion raises `RangeDefect` for a low half of 2^31 or
+    # more, so a shard of 2 GiB to 4 GiB (and the same range above every
+    # 4 GiB) could not be mapped on Windows. The halves are computed by this
+    # pure function, so the rule is checked here on every platform.
+    proc rejoin(h: tuple[high, low: int32]): uint64 =
+      (uint64(cast[uint32](h.high)) shl 32) or uint64(cast[uint32](h.low))
+    check mappingSizeHalves(Sz) == (high: 0'i32, low: int32(Sz))
+    when sizeof(int) >= 8:                     # sizes past 2 GiB need it
+      const gib = 1 shl 30
+      for size in [Sz, 2 * gib - 1, 2 * gib, 3 * gib, 4 * gib - 1, 4 * gib,
+                   4 * gib + 2 * gib + 5, 7 * gib, high(int)]:
+        let h = mappingSizeHalves(size)        # PRIMARY: must not raise
+        check rejoin(h) == uint64(size)        # PRIMARY: nothing lost
+      check mappingSizeHalves(2 * gib) == (high: 0'i32, low: low(int32))
+      check mappingSizeHalves(4 * gib) == (high: 1'i32, low: 0'i32)
+
 suite "the chosen-base contract":
 
   test "a mapping can be forced to a base the caller picked":
-    # §4.5(b) at the primitive level, and the one place the two platforms differ
-    # in what they will ACCEPT rather than in what they do: POSIX `MAP_FIXED`
-    # needs page alignment, `MapViewOfFileEx` needs the 64 KiB allocation
-    # granularity and rejects a merely page-aligned base outright.
+    # Verification obligation (b) at the primitive level, and the one place the
+    # two platforms differ in what they will ACCEPT rather than in what they do:
+    # POSIX `MAP_FIXED` needs page alignment, `MapViewOfFileEx` needs the 64 KiB
+    # allocation granularity and rejects a merely page-aligned base outright.
     # `shmGSetMapBaseAlignment` is exported so a caller of the test seam can
     # pick a legal address instead of hard-coding a POSIX-legal one.
     check shmGSetMapBaseAlignment > 0
@@ -412,3 +478,78 @@ suite "the chosen-base contract":
     check peek(v, 0) == 0xCAFE_BABE_DEAD_F00D'u64
     unmapShared(v, Sz)
     closeFile(f)
+
+when not defined(windows):
+  # THE REGULAR-FILE CONTRACT. Every file this library opens by name lives in
+  # a directory the processes it serves can write to: io-mon puts the set's
+  # shard files in a monitored command's capture directory, and the command
+  # can replace any of them. POSIX `open(2)` does not return from a read-only
+  # open of a FIFO that has no writer
+  # (https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html,
+  # `O_NONBLOCK`), so a FIFO swapped in for shard0 left a producer that grew
+  # the set blocked for ever in `lockChain`. Measured through io-mon's
+  # `io-mon run` at nim-shm-gset `b95bb35`: the monitored shell sat in
+  # `wait_for_partner` until killed. So `openReadOnly` / `openReadWrite`
+  # open without blocking, and refuse (`InvalidShmFile`) anything `fstat`
+  # on the open descriptor does not call a regular file; a
+  # grower then finds the chain gone and counts a growth failure. A watchdog
+  # alarm turns a regression (an open that never returns) into a failure.
+  proc onOpenWatchdog(sig: cint) {.noconv.} =
+    const msg = "\nWATCHDOG: an open by name blocked on a non-regular file\n"
+    discard posix.write(2, msg.cstring, msg.len)
+    exitnow(3)
+
+  suite "the regular-file contract":
+
+    setup:
+      signal(SIGALRM, onOpenWatchdog)
+      discard alarm(60)
+
+    teardown:
+      discard alarm(0)
+
+    test "openReadOnly and openReadWrite refuse a FIFO without blocking":
+      let dir = freshDir("fifo")
+      defer: removeDir(dir)
+      let path = dir / "shard0"
+      require mkfifo(path.cstring, 0o600.Mode) == 0
+      let ro = openReadOnly(path)
+      check (not ro.isValid)                  # PRIMARY ASSERTION
+      if ro.isValid: closeFile(ro)
+      let rw = openReadWrite(path)
+      check (not rw.isValid)                  # PRIMARY ASSERTION
+      if rw.isValid: closeFile(rw)
+
+    test "a symlink to a FIFO is refused without blocking":
+      let dir = freshDir("linkfifo")
+      defer: removeDir(dir)
+      let fifo = dir / "elsewhere"
+      require mkfifo(fifo.cstring, 0o600.Mode) == 0
+      createSymlink(fifo, dir / "shard0")
+      check (not openReadOnly(dir / "shard0").isValid)   # PRIMARY ASSERTION
+      check (not openReadWrite(dir / "shard0").isValid)  # PRIMARY ASSERTION
+
+    test "a symlink to a regular file still opens both ways":
+      # Links are followed: what is checked is the file the open reached.
+      # io-mon names a chain through a link to its shard in a test of its
+      # forged-pin defence, and the producer must still attach there.
+      let dir = freshDir("link")
+      defer: removeDir(dir)
+      let target = dir / "real.bin"
+      closeFile(makeSized(target, Sz))
+      createSymlink(target, dir / "shard0")
+      let ro = openReadOnly(dir / "shard0")
+      check ro.isValid                                    # PRIMARY ASSERTION
+      if ro.isValid: closeFile(ro)
+      let rw = openReadWrite(dir / "shard0")
+      check rw.isValid                                    # PRIMARY ASSERTION
+      if rw.isValid: closeFile(rw)
+
+    test "lockChain on a FIFO in shard0's place returns no lock, without blocking":
+      let dir = freshDir("lockfifo")
+      defer: removeDir(dir)
+      let path0 = dir / "shard0"
+      require mkfifo(path0.cstring, 0o600.Mode) == 0
+      let lk = lockChain(path0)
+      check (not lk.isValid)                  # PRIMARY ASSERTION
+      unlockChain(lk)

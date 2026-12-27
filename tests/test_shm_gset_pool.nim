@@ -1,4 +1,4 @@
-## HOST-SIDE RECYCLING POOL suite (HM-3) — `src/shm_gset/pool.nim`.
+## HOST-SIDE RECYCLING POOL suite — `src/shm_gset/pool.nim`.
 ##
 ## NOTHING HERE IS MOCKED. Every case runs against real shard files in a real
 ## directory, created by the real `newSetPool` → `acquire` → `startHost` /
@@ -15,38 +15,39 @@
 ## compile-time gated so it cannot ship. Without the flag the file does not
 ## compile, so it cannot silently degrade into a weaker run.
 ##
-## THE FOUR MILESTONE PROPERTIES, and the failure each guards:
+## THE FOUR HEADLINE PROPERTIES, and the failure each guards:
 ##
 ##   1. `pool_stops_growing_after_warmup` — the entire point of recycling, and
 ##      it must be MEASURED. Twelve actions of similar input size through one
 ##      pool must link the shards ONCE; the same twelve actions without the pool
 ##      re-grow the whole chain every time. If this breaks, the pool is a
-##      no-op wrapper around `createSet` and the campaign's latency argument is
-##      gone.
+##      no-op wrapper around `createSet` and the latency argument for pooling
+##      is gone.
 ##   2. `pool_never_hands_out_an_unreset_chain` — the structural guarantee. If
 ##      this breaks, one action is handed another action's evidence: a wrong
 ##      dependency set, the cardinal sin.
 ##   3. `recycle_soak` — many successive recycles, disjoint input sets, exact
 ##      union per generation. Lives in `test_shm_gset_soak.nim` (it is the soak
-##      harness extended, per the milestone) rather than here.
+##      harness extended) rather than here.
 ##   4. `pool_under_concurrency_never_shares_a_chain` — N in-flight actions.
 ##      If this breaks, two actions write into one segment and BOTH dependency
 ##      sets are wrong.
 ##
-## Plus the consumer-identity semantics chosen for the reaper hazard HM-2
-## recorded (`pooled_chain_owner_is_the_pool_process`,
+## Plus the consumer-identity semantics chosen for the reaper hazard the reset
+## work recorded (`pooled_chain_owner_is_the_pool_process`,
 ## `a_fork_child_cannot_touch_the_parents_pooled_chain` and
 ## `a_fork_child_cannot_destroy_the_parents_pool` — one per guarded entry point:
-## the first two cover `acquire` / `release` / `close`, the last covers
-## `destroySetPool`, which was untested and therefore shipped unguarded for a
-## round), and the three `ResetStatus` refusal policies the campaign specified.
+## the first two cover `acquire` / `release` / `close` and the lease's
+## `collectFinal`, the last covers `destroySetPool`, which was untested and
+## therefore shipped unguarded for a round), and the three `ResetStatus`
+## refusal policies the design calls for.
 ##
 ## And three properties that were ASSERTED IN PROSE before they were tested —
 ## each added after a mutation of the shipped code reddened nothing:
 ##
 ##   - `release_marks_the_consumer_gone_for_a_late_producer` — deleting
 ##     `markConsumerGone` from `release` used to leave the whole suite green,
-##     while the README and the milestone both claimed the behaviour.
+##     while the README and the design both claimed the behaviour.
 ##   - `a dropped lease survives close and is swept by destroySetPool` — the
 ##     honest shape of "close leaves nothing behind", including what it does
 ##     NOT clean up and where that is cleaned up instead.
@@ -54,13 +55,23 @@
 ##     the segment's: `allocShared0` memory has no destructor, so a seq whose
 ##     payload is merely truncated is orphaned (valgrind: 136 bytes definitely
 ##     lost, per pool).
+##
+## And retirement against a producer that is already growing the chain:
+## `a producer that is growing the chain when it is retired leaves no shard`
+## parks a real producer thread at `spBeforeShardLink`, past `emit`'s liveness
+## check, across a release that retires the chain. Before linking and retiring
+## were serialized under the chain lock, the parked producer linked `shard1`
+## after the unlink walk and the file stayed on disk; its control,
+## `a producer that emits after a retiring release links no shard`, starts the
+## emit after the release instead.
 
-import std/[atomics, locks, os, osproc, sets, strutils, unittest]
+import std/[atomics, locks, os, osproc, sets, strutils, times, unittest]
 import shm_gset
 import shm_gset/transport
 import shm_gset/platform
 import shm_gset/pool
 import ./xproc
+import ./expected_failure
 
 when not defined(windows):
   # Only for the two cases below that are ABOUT `fork` inheritance and are
@@ -108,7 +119,10 @@ proc deadOwnerPool(args: seq[string]) =
     dir = args[0]
     rounds = parseInt(args[1])
     perRound = parseInt(args[2])
-  var cp = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048)
+  # Recycles a grown chain on purpose (see `maxIdleShards`), so the chain the
+  # parent reaps is the one this pool kept.
+  var cp = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
+                      maxIdleShards = 0)
   for r in 0 ..< rounds:
     var cl = cp.acquire("child-" & $r)
     if not cl.available: exitChild(2)
@@ -117,6 +131,27 @@ proc deadOwnerPool(args: seq[string]) =
   exitChild(0)                               # no close: files are left
 
 registerChildRole("deadOwnerPool", deadOwnerPool)
+
+proc lateAttacher(args: seq[string]) =
+  ## A descendant of an action that holds the chain's path but has not attached
+  ## yet. It waits for the `go` file, then attaches, emits ONE element, detaches,
+  ## and reports through its exit status: 10 + ord(EmitStatus) after an
+  ## attach, 2 when the attach was refused, 4 when `go` never appeared.
+  let
+    path0 = args[0]
+    go = args[1]
+    elem = args[2]
+  var waited = 0
+  while not fileExists(go):
+    if waited > 20_000: exitChild(4)
+    sleep(1); inc waited
+  var pr = attachProducer(path0)
+  if not pr.available: exitChild(2)
+  let st = pr.emit(bytesOf(elem))
+  pr.detach()
+  exitChild(10 + ord(st))
+
+registerChildRole("lateAttacher", lateAttacher)
 xprocChildEntry()
 
 proc expectedSet(tag: string; n: int): HashSet[string] =
@@ -140,7 +175,7 @@ proc headerU64(path0: string; off: int): uint64 =
   copyMem(addr result, addr buf[0], 8)
 
 # ---------------------------------------------------------------------------
-# 1. the measured point of the milestone: growth stops after warmup
+# 1. the measured point of the pool: growth stops after warmup
 # ---------------------------------------------------------------------------
 
 suite "recycling actually recycles":
@@ -149,10 +184,10 @@ suite "recycling actually recycles":
     # TWELVE actions of similar input size, not two.
     #
     # WHY TWELVE. The one failure mode this property has is an arena bump
-    # pointer that does not REBASE across generations (HM-2). MEASURED under
-    # THIS test's parameters — shard0Cap 64, arena 2048, 1500 elements an action
-    # — by deleting the rebase from `reserveArena` in a scratch copy of `src/`
-    # and running exactly the loop below:
+    # pointer that does not REBASE across generations. MEASURED under THIS
+    # test's parameters — shard0Cap 64, arena 2048, 1500 elements an action — by
+    # deleting the rebase from `reserveArena` in a scratch copy of `src/` and
+    # running exactly the loop below:
     #
     #   shipped:      4 4 4 4 4 4 4 4 4 4 4 4
     #   no rebase:    4 4 5 5 5 5 5 5 5 5 5 6
@@ -160,16 +195,16 @@ suite "recycling actually recycles":
     # So the growth is NOT periodic: the extra shard first appears on the THIRD
     # fill and the next one only NINE fills later, because what decides when the
     # chain links again is how much of the newest shard's arena a generation
-    # happens to consume. (HM-2's "one shard every second fill" was measured on
-    # a differently-parameterised chain and does not hold here; it is not a
-    # constant of the defect.)
+    # happens to consume. (The reset work's "one shard every second fill" was
+    # measured on a differently-parameterised chain and does not hold here; it
+    # is not a constant of the defect.)
     #
     # Two things follow. A two-round test passes whether or not the property it
-    # names holds, which is exactly what happened in HM-2. And eleven
-    # post-warmup fills is the MARGIN this buys: for the defect above, rounds
-    # 2..11 each redden `perRound[r] == warm` — ten independent failures rather
-    # than one — and a variant with more arena headroom, whose first extra link
-    # lands later, is still caught anywhere up to the eleventh fill.
+    # names holds, which is exactly what happened during the reset work. And
+    # eleven post-warmup fills is the MARGIN this buys: for the defect above,
+    # rounds 2..11 each redden `perRound[r] == warm` — ten independent failures
+    # rather than one — and a variant with more arena headroom, whose first
+    # extra link lands later, is still caught anywhere up to the eleventh fill.
     const
       rounds = 12
       perAction = 1500
@@ -178,8 +213,12 @@ suite "recycling actually recycles":
     defer:
       removeDir(pooledDir); removeDir(plainDir)
 
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
     var p = newSetPool(pooledDir, "io-mon", shard0Cap = 64,
-      shard0ArenaCap = 2048, maxIdle = 4)
+      shard0ArenaCap = 2048, maxIdle = 4, maxIdleShards = 0)
     var perRound: seq[int]
     var filesPerRound: seq[int]
     var anchors = initHashSet[string]()
@@ -235,8 +274,12 @@ suite "the pool owns reset":
   test "pool_never_hands_out_an_unreset_chain":
     let dir = freshDir("unreset")
     defer: removeDir(dir)
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
     var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
-      maxIdle = 2)
+      maxIdle = 2, maxIdleShards = 0)
 
     # --- STRUCTURAL half: the shapes, not the values. -----------------------
     # A lease cannot be forged (private fields), cannot be recycled, ended or
@@ -413,8 +456,12 @@ suite "the pool under concurrency":
       nThreads = 6
       rounds = 25
       perRound = 300
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
     var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
-      maxIdle = nThreads)
+      maxIdle = nThreads, maxIdleShards = 0)
     gWorkersDone.store(0)
     gWorkersMayExit.store(0)
     var ths: array[nThreads, Thread[WorkerArg]]
@@ -463,10 +510,10 @@ suite "the pool under concurrency":
 suite "a pooled chain is owned by the POOL's process":
 
   test "pooled_chain_owner_is_the_pool_process":
-    # HM-2 flagged that `reset` re-points `ShOffConsumerPid` at the CALLING
-    # process and warned that this could hand the reaper an owner pid that
-    # exits first. Two facts settle it, and both are asserted here rather than
-    # reasoned about:
+    # The reset work flagged that `reset` re-points `ShOffConsumerPid` at the
+    # CALLING process and warned that this could hand the reaper an owner pid
+    # that exits first. Two facts settle it, and both are asserted here rather
+    # than reasoned about:
     #
     #   (a) the reaper does not read that field at all — its owner pid comes
     #       from the shard file's NAME, which `reset` never touches. So a chain
@@ -477,7 +524,11 @@ suite "a pooled chain is owned by the POOL's process":
     #       other process (the next test).
     let dir = freshDir("owner")
     defer: removeDir(dir)
-    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048)
+    # This test is about the RECYCLE path, and its workload grows the tiny
+    # shard0; `maxIdleShards = 0` keeps grown chains idle so they are
+    # recycled (by default a grown chain is retired on release, which
+    # test_shm_gset_pool_retention pins).
+    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048, maxIdleShards = 0)
     var anchor = ""
     for r in 0 ..< 20:
       var l = p.acquire("run-" & $r)
@@ -527,7 +578,9 @@ suite "a pooled chain is owned by the POOL's process":
       # inherited lease would `markConsumerGone` on a chain the PARENT is still
       # serving an action with — and every producer of that action would begin
       # fast-failing with `emConsumerGone`: unmonitored, and silently. A child
-      # that "acquired" would reset the parent's live chain out from under it.
+      # that took the lease's final union would close admission the same way,
+      # and a child that "acquired" would reset the parent's live chain out
+      # from under it.
       let dir = freshDir("forkpool")
       defer: removeDir(dir)
       var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048)
@@ -543,9 +596,14 @@ suite "a pooled chain is owned by the POOL's process":
         var inherited = p.acquire("child-run")
         let acquireRefused = (not inherited.available) and
           inherited.refusal == prForeignProcess
+        # Refused: an empty union that says it is incomplete, and admission
+        # on the parent's chain left open.
+        let final = l.collectFinal(initDuration(milliseconds = 50))
+        let finalRefused = (not final.complete) and final.elements.len == 0
         l.release()                                 # must be a no-op here
         let closeRefused = p.close() < 0
-        quitChild(if acquireRefused and closeRefused: cint(0) else: cint(6))
+        quitChild(if acquireRefused and finalRefused and closeRefused: cint(0)
+                  else: cint(6))
       check child > 0
       var st: cint
       check waitpid(child, st, 0) == child
@@ -653,8 +711,9 @@ suite "the pool's policy for each reset refusal":
   test "rsBusyProducers is RETRIED, then the chain is retired":
     # Transient by nature: the refusal clears when those processes exit. But it
     # is not GUARANTEED to clear — a detached descendant that outlives its root
-    # is the §4.1 shape — so an unbounded retry would wedge the pool on one
-    # chain forever. Budgeted retry, then retire.
+    # is the orphaned-descendant shape (README "Design background") — so an
+    # unbounded retry would wedge the pool on one chain forever. Budgeted retry,
+    # then retire.
     let dir = freshDir("busy")
     defer: removeDir(dir)
     var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
@@ -820,7 +879,7 @@ suite "the pool's policy for each reset refusal":
 suite "release ends the action for its producers":
 
   test "release_marks_the_consumer_gone_for_a_late_producer":
-    # THE PROPERTY THE README AND THE MILESTONE BOTH ASSERT, and which nothing
+    # THE PROPERTY THE README AND THE DESIGN BOTH ASSERT, and which nothing
     # tested until now: `release` marks the consumer GONE, so a producer of the
     # FINISHED action that emits afterwards fast-fails with `emConsumerGone`
     # instead of writing into a chain the next action is about to be handed.
@@ -845,8 +904,8 @@ suite "release ends the action for its producers":
     let anchor = l.path0
 
     # A REAL producer of this action that is STILL ATTACHED when the action
-    # ends — the §4.1 shape: a descendant that outlives the tree its root
-    # belonged to and keeps writing.
+    # ends — the orphaned-descendant shape (README "Design background"): a
+    # descendant that outlives the tree its root belonged to and keeps writing.
     var late = attachProducer(anchor)
     check late.available
     check late.emit(bytesOf("during/the/action.h")) == emInserted  # CONTROL:
@@ -875,6 +934,109 @@ suite "release ends the action for its producers":
     var seen = unionOfLease(l2)
     check "after/the/action.h" notin seen
     check "during/the/action.h" notin seen
+    l2.release()
+    check p.close() == 0
+    check shardFileCount(dir) == 0
+
+# ---------------------------------------------------------------------------
+# 6b. the lease's final union
+# ---------------------------------------------------------------------------
+#
+# The action's evidence is the lease's `collectFinal`: close admission, drain
+# (no live producer in the registry, no insert in flight) for up to the bound,
+# then walk every shard once. The race the transport suite drives for the bare
+# host is driven here through a lease: an emit admitted while the consumer is
+# alive is paused before it publishes (the schedule hooks this file is built
+# with), and the lease's final union is taken inside that pause.
+
+let leaseDrainBound = initDuration(milliseconds = 200)
+
+var gFinalLease: ptr SetLease
+var gLeaseFinal: FinalUnion
+var gLeaseFinalTaken: bool
+
+proc leaseFinalAtSlotClaim(p: SchedulePoint) {.gcsafe, raises: [].} =
+  ## Once, at the paused insert's slot claim: take the lease's final union.
+  if p == spBeforeSlotCas and not gLeaseFinalTaken:
+    gLeaseFinalTaken = true
+    {.cast(gcsafe).}:
+      try:
+        gLeaseFinal = gFinalLease[].collectFinal(leaseDrainBound)
+      except CatchableError:
+        discard
+
+proc namesOf(u: FinalUnion): HashSet[string] =
+  result = initHashSet[string]()
+  for e in u.elements: result.incl strOf(e)
+
+suite "the lease's final union":
+
+  test "an insert that succeeds while the lease's final union is read is in it or marks it incomplete":
+    # A producer of the action is still attached. Its emit of `late` is
+    # admitted while the consumer is alive and paused just before it
+    # publishes; the lease's final union is taken inside that pause, and the
+    # emit then publishes and returns `emInserted`. The union holds the
+    # element or says it is incomplete. Once the producer has gone the same
+    # call is complete, and the chain the pool recycles admits the next
+    # action's producers again.
+    let dir = freshDir("lease-final")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 1024, shard0ArenaCap = 65536,
+      maxIdle = 2)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    var pr = attachProducer(anchor)
+    check pr.available
+    let deps = expectedSet("a0", 20)
+    for d in deps: check pr.emit(bytesOf(d)) == emInserted
+    const late = "a0/late/dep.h"
+    gFinalLease = addr l
+    gLeaseFinalTaken = false
+    gLeaseFinal = FinalUnion()
+    setScheduleHook(leaseFinalAtSlotClaim)
+    let lateStatus = pr.emit(bytesOf(late))
+    setScheduleHook(nil)
+    # Fixture: the union was taken inside the emit, the emit was admitted, and
+    # the element really is in the chain (a walk after the emit sees it).
+    check gLeaseFinalTaken
+    check lateStatus == emInserted
+    check late in unionOfLease(l)
+    let got = namesOf(gLeaseFinal)
+    check (deps - got).len == 0
+    check(late in got or not gLeaseFinal.complete)  # PRIMARY ASSERTION
+    pr.detach()
+    let again = l.collectFinal(leaseDrainBound)
+    check again.complete
+    check namesOf(again) == deps + toHashSet([late])
+    # Admission stays closed for the rest of this action. A producer that
+    # emits now is refused, and its element is missing from every union of
+    # this action, so the next one says it is incomplete.
+    var tardy = attachProducer(anchor)
+    check tardy.available
+    check tardy.emit(bytesOf("a0/after/the/final/union.h")) == emConsumerGone
+    tardy.detach()
+    let after = l.collectFinal(leaseDrainBound)
+    check (not after.complete)
+    check namesOf(after) == deps + toHashSet([late])
+    l.release()
+    # A spent lease has no union to give, and says so.
+    let spent = l.collectFinal(leaseDrainBound)
+    check (not spent.complete)
+    check spent.elements.len == 0
+
+    # The next action recycles this chain, and its producers are admitted.
+    var l2 = p.acquire("action-1")
+    check l2.available
+    check l2.path0 == anchor                    # the same chain, recycled
+    check p.stats.recycledAcquires == 1
+    var pr2 = attachProducer(l2.path0)
+    check pr2.available
+    check pr2.emit(bytesOf("a1/dep.h")) == emInserted  # PRIMARY ASSERTION
+    pr2.detach()
+    let final2 = l2.collectFinal(leaseDrainBound)
+    check final2.complete
+    check namesOf(final2) == toHashSet(["a1/dep.h"])
     l2.release()
     check p.close() == 0
     check shardFileCount(dir) == 0
@@ -981,5 +1143,277 @@ suite "the pool's own shutdown":
         " pool lifecycles: ", growth, " bytes"
       check growth < maxGrowthBytes               # PRIMARY ASSERTION
       check shardFileCount(dir) == 0              # ...and nothing on disk either
+
+
+# ---------------------------------------------------------------------------
+# a producer that attaches after the chain was recycled
+# ---------------------------------------------------------------------------
+#
+# The quiescence check in `reset` protects the producers REGISTERED when it
+# scans. A process of action A that holds the chain's path but has not attached
+# yet (a paused descendant, or a fork child between its detach and its
+# re-attach) is invisible to it. The pool resets the chain and leases it to
+# action B; the late process then attaches cleanly, because the seal is clear,
+# and its element lands in B's set. The README's claim that "one action's
+# dependencies can never be attributed to another" does not hold for it.
+#
+# The late process is a real child process (`tests/xproc.nim`), started while A
+# holds the lease and released by a file once B holds it.
+
+suite "a producer that attaches after a reset":
+
+  test "a producer of A that attaches before the recycle leaves nothing in B":
+    # CONTROL: the same child, released while A still holds the lease. Its
+    # element is A's; the recycle drops it, and B's set is empty.
+    let dir = freshDir("late-attach-before")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
+      maxIdle = 2)
+    var a = p.acquire("action-a")
+    check a.available
+    let pathA = a.path0
+    let go = dir / "go"
+    var c = startChild("lateAttacher", pathA, go, "from-a")
+    writeFile(go, "")
+    check waitChild(c) == 10 + ord(emInserted)   # it attached and inserted
+    check "from-a" in unionOfLease(a)
+    a.release()
+    var b = p.acquire("action-b")
+    check b.available
+    check b.path0 == pathA                       # the same chain, recycled
+    check p.stats.recycledAcquires == 1
+    check unionOfLease(b).len == 0
+    b.release()
+    check p.close() == 0
+
+  expectedFailure "a producer of A that attaches after the recycle cannot insert into B":
+    let dir = freshDir("late-attach-after")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 64, shard0ArenaCap = 2048,
+      maxIdle = 2)
+    var a = p.acquire("action-a")
+    check a.available
+    let pathA = a.path0
+    let genA = a.generation
+    let go = dir / "go"
+    # A's descendant exists and holds A's path, but has not attached.
+    var c = startChild("lateAttacher", pathA, go, "from-a")
+    a.release()
+    var b = p.acquire("action-b")
+    # Fixture: B was given A's chain, recycled by a reset that succeeded.
+    check b.available
+    check b.path0 == pathA
+    check p.stats.recycledAcquires == 1
+    check b.generation > genA
+    writeFile(go, "")
+    let status = waitChild(c)
+    echo "    [late attacher] exit status ", status, " (2 = attach refused, ",
+      "10 + ord(EmitStatus) after an attach; emInserted = ",
+      10 + ord(emInserted), ")"
+    # Fixture: the child ran to the end (attached and emitted, or was refused).
+    check status == 2 or status in 10 .. 10 + ord(high(EmitStatus))
+    # The attribution claim: nothing A's process emits is in B's set.
+    checkFixed("from-a" notin unionOfLease(b))
+    b.release()
+    check p.close() == 0
+
+# ---------------------------------------------------------------------------
+# 9. retirement vs a producer that is ALREADY growing the chain
+# ---------------------------------------------------------------------------
+#
+# `emit` tests the consumer's liveness once, at its start. An insert already
+# past that test can be about to link a new shard when the action ends and the
+# pool retires the chain. Retirement unlinks the chain's files and forgets the
+# chain, and the reaper never collects a file whose owner pid (the pool's
+# process) is alive, so a shard linked behind the unlink stays on disk for the
+# life of the host. The producer here runs on its own thread and is paused by
+# the schedule hook at `spBeforeShardLink`, after its file is initialised and
+# before the link.
+
+var gGrowPausePoint: Atomic[int] # ord(SchedulePoint) the producer parks at
+var gGrowPaused: Atomic[int]     # the producer reached that point
+var gGrowGo: Atomic[int]         # the main thread lets it continue
+var gGrowStatus: Atomic[int]     # ord(EmitStatus) of the emit that grew, + 1
+var gGrowAttachFailed: Atomic[int]
+var gReleaserStarted: Atomic[int]
+
+proc pauseAtFirstShardLink(point: SchedulePoint) {.gcsafe, raises: [].} =
+  if ord(point) == gGrowPausePoint.load(moAcquire) and
+      gGrowPaused.load(moAcquire) == 0:
+    gGrowPaused.store(1, moRelease)
+    while gGrowGo.load(moAcquire) == 0: yieldThread()
+
+proc growingProducer(path0: string) {.thread.} =
+  ## Attach, then emit distinct elements until one of them grows the chain. The
+  ## hook parks that emit at the link; it finishes once the main thread says go.
+  {.cast(gcsafe).}:
+    var pr = attachProducer(path0)
+    if not pr.available:
+      gGrowAttachFailed.store(1, moRelease)
+      gGrowPaused.store(1, moRelease)
+      return
+    setScheduleHook(pauseAtFirstShardLink)
+    var j = 0
+    while gGrowPaused.load(moAcquire) == 0 and j < 100_000:
+      let st = pr.emit(bytesOf("grow/path/to/file-" & $j & ".h"))
+      if gGrowPaused.load(moAcquire) != 0:
+        gGrowStatus.store(ord(st) + 1, moRelease)
+      elif st notin {emInserted, emExists}:
+        break
+      inc j
+    setScheduleHook(nil)
+    pr.detach()
+    if gGrowPaused.load(moAcquire) == 0:
+      gGrowPaused.store(1, moRelease)     # never grew: let the main thread see it
+
+proc releaser(l: ptr SetLease) {.thread.} =
+  {.cast(gcsafe).}:
+    gReleaserStarted.store(1, moRelease)
+    l[].release()
+
+proc resetGrowth(point: SchedulePoint) =
+  gGrowPausePoint.store(ord(point)); gGrowPaused.store(0); gGrowGo.store(0)
+  gGrowStatus.store(0); gGrowAttachFailed.store(0); gReleaserStarted.store(0)
+
+proc chainFilesLeft(dir, path0: string): seq[string] =
+  ## Every file in `dir` that belongs to the chain anchored at `path0`: its
+  ## shards and any temp file a grower made for it.
+  let stem = extractFilename(path0)[0 ..< extractFilename(path0).len -
+    ".shard0".len]
+  for _, p in walkDir(dir):
+    if extractFilename(p).startsWith(stem & "."): result.add extractFilename(p)
+
+proc chainShardsLeft(dir, path0: string): seq[string] =
+  for f in chainFilesLeft(dir, path0):
+    if ".shardtmp." notin f: result.add f
+
+suite "retirement against a producer that is growing the chain":
+
+  test "a producer that emits after a retiring release links no shard":
+    # CONTROL: the emit starts after the release, so `emit`'s own liveness test
+    # turns it away and the retired chain leaves nothing behind.
+    let dir = freshDir("retire-late-emit")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    var pr = attachProducer(anchor)
+    check pr.available
+    check pr.emit(bytesOf("during/the/action.h")) == emInserted
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    l.release()                                 # maxIdle = 0: this retires
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    check chainFilesLeft(dir, anchor).len == 0
+    for j in 0 ..< 64:                          # enough to grow a live chain
+      check pr.emit(bytesOf("after/" & $j & ".h")) == emConsumerGone
+    pr.detach()
+    check chainFilesLeft(dir, anchor).len == 0  # PRIMARY ASSERTION
+    check p.close() == 0
+
+  test "a producer that is growing the chain when it is retired leaves no shard":
+    let dir = freshDir("retire-mid-growth")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    resetGrowth(spBeforeShardLink)
+    var th: Thread[string]
+    createThread(th, growingProducer, anchor)
+    while gGrowPaused.load(moAcquire) == 0: yieldThread()
+    # Fixture: the producer attached and is parked at the link, its emit past
+    # the liveness test, with the chain still one shard long.
+    check gGrowAttachFailed.load(moAcquire) == 0
+    check l.shardCount == 1
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    l.release()                                 # maxIdle = 0: this retires
+    # Fixture: the chain was retired and its shard files unlinked. The grower's
+    # temp file is still there; it is not a shard.
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    check chainShardsLeft(dir, anchor).len == 0
+    gGrowGo.store(1, moRelease)                 # the producer links now
+    joinThread(th)
+    # Fixture: the parked emit returned (its element went into shard0 or the
+    # growth was refused).
+    check gGrowStatus.load(moAcquire) != 0
+    let left = chainFilesLeft(dir, anchor)
+    if left.len > 0: echo "    [left on disk] ", left
+    check left.len == 0                         # PRIMARY ASSERTION: the
+                                                # parked link was refused, or
+                                                # landed before the unlink walk
+    check p.close() == 0
+
+  test "a producer that opened the chain lock before the retirement finds the mark":
+    # The order in which only the RETIRED MARK can stop the link: the producer
+    # opened its chain-lock descriptor on shard0 before the retirement, so the
+    # anchor's unlink does not turn it away; it takes the lock on the unlinked
+    # inode once the retirement releases it, and must read the mark there.
+    let dir = freshDir("retire-after-lock-open")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    resetGrowth(spChainLockOpened)
+    var th: Thread[string]
+    createThread(th, growingProducer, anchor)
+    while gGrowPaused.load(moAcquire) == 0: yieldThread()
+    # Fixture: the producer attached and holds an open descriptor of the
+    # anchor, not yet the lock, with the chain still one shard long.
+    check gGrowAttachFailed.load(moAcquire) == 0
+    check l.shardCount == 1
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    l.release()                                 # maxIdle = 0: this retires
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    check chainShardsLeft(dir, anchor).len == 0
+    gGrowGo.store(1, moRelease)                 # the producer locks now
+    joinThread(th)
+    check gGrowStatus.load(moAcquire) != 0
+    let left = chainFilesLeft(dir, anchor)
+    if left.len > 0: echo "    [left on disk] ", left
+    check left.len == 0                         # PRIMARY ASSERTION: the mark
+                                                # refused the link
+    check p.close() == 0
+
+  test "retirement waits for a producer that is linking a shard, then removes it":
+    # The other order: the producer already holds the chain lock, has re-read
+    # the chain as not retired, and is about to link. Retirement must wait for
+    # the link and then remove the new shard with the rest; unlinking without
+    # the lock would walk the chain before the link and miss it.
+    let dir = freshDir("retire-during-link")
+    defer: removeDir(dir)
+    var p = newSetPool(dir, "io-mon", shard0Cap = 16, shard0ArenaCap = 1024,
+      maxIdle = 0)
+    var l = p.acquire("action-0")
+    check l.available
+    let anchor = l.path0
+    resetGrowth(spChainLockedBeforeLink)
+    var th: Thread[string]
+    createThread(th, growingProducer, anchor)
+    while gGrowPaused.load(moAcquire) == 0: yieldThread()
+    check gGrowAttachFailed.load(moAcquire) == 0
+    let retiredBefore = p.stats.retired[rrIdleOverflow]
+    var rel: Thread[ptr SetLease]
+    createThread(rel, releaser, addr l)         # maxIdle = 0: this retires
+    while gReleaserStarted.load(moAcquire) == 0: yieldThread()
+    sleep(200)
+    # Fixture: the retiring release is held off by the producer's lock, so the
+    # anchor is still on disk while the producer is parked inside it.
+    check fileExists(anchor)
+    gGrowGo.store(1, moRelease)                 # the producer links now
+    joinThread(th)
+    joinThread(rel)
+    check gGrowStatus.load(moAcquire) != 0
+    check p.stats.retired[rrIdleOverflow] == retiredBefore + 1
+    let left = chainFilesLeft(dir, anchor)
+    if left.len > 0: echo "    [left on disk] ", left
+    check left.len == 0                         # PRIMARY ASSERTION
+    check p.close() == 0
+
+reportExpectedFailures()
 
 reportNotApplicable()

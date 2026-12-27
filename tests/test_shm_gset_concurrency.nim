@@ -1,15 +1,16 @@
-## Deterministic concurrency verification for `nim-shm-gset` (design spec §4.5).
+## Deterministic concurrency verification for `nim-shm-gset` (README.md,
+## "Verification obligations").
 ## Built with `-d:shmGSetScheduleHooks --threads:on`. Every window below is driven
 ## to a SPECIFIC interleaving via the schedule hooks (barrier + release), so these
 ## are DETERMINISTIC regression tests, not flaky stress. x86-64 Linux.
 ##
-## Coverage:
-##   §4.5(b) position-independence via MAP_FIXED at a deliberately chosen base +
-##           the absolute-pointer debug assertion.
-##   §4.5(c) slot-claim race, double-grow (no leaked shard/.shardtmp), arena
-##           reserve/publish ordering (torn read), reaper-vs-flock.
-##   §4.5(d) real multi-process (fork) SIGKILL fault injection at every publish
-##           point; the single-threaded reader's union stays correct.
+## Coverage, by verification obligation:
+##   (b) position-independence via MAP_FIXED at a deliberately chosen base +
+##       the absolute-pointer debug assertion.
+##   (c) slot-claim race, double-grow (no leaked shard/.shardtmp), arena
+##       reserve/publish ordering (torn read), reaper-vs-flock.
+##   (d) real multi-process (fork) SIGKILL fault injection at every publish
+##       point; the single-threaded reader's union stays correct.
 
 import std/[os, sets, strutils, tables, times, unittest, atomics]
 import shm_gset
@@ -77,7 +78,7 @@ proc resetBarrier() =
 
 # --- (b) position-independence via MAP_FIXED --------------------------------
 
-suite "position-independence via MAP_FIXED (design spec §4.5(b))":
+suite "position-independence via MAP_FIXED (verification obligation (b))":
   test "a shard mapped at a deliberately chosen base sees the identical set":
     let dir = freshDir("mapfixed")
     defer: removeDir(dir)
@@ -138,7 +139,7 @@ proc collidingPair(cap: int): (seq[byte], seq[byte]) =
     inc i
     doAssert i < 1_000_000, "no colliding pair found"
 
-suite "slot-claim race (design spec §4.5(c))":
+suite "slot-claim race (verification obligation (c))":
   test "two producers CAS the same slot for distinct elements; both land":
     let dir = freshDir("slotrace")
     defer: removeDir(dir)
@@ -174,7 +175,7 @@ suite "slot-claim race (design spec §4.5(c))":
 
 # --- (c) double-grow: exactly one shard file, no leaked temp ----------------
 
-suite "double-grow (design spec §4.5(c))":
+suite "double-grow (verification obligation (c))":
   test "two producers link a new shard concurrently; one file, no leak":
     let dir = freshDir("doublegrow")
     defer: removeDir(dir)
@@ -221,7 +222,7 @@ suite "double-grow (design spec §4.5(c))":
 
 # --- (c) arena reserve/publish ordering (no torn read) ----------------------
 
-suite "arena reserve/publish ordering (design spec §4.5(c))":
+suite "arena reserve/publish ordering (verification obligation (c))":
   test "a slot is never visible before its arena bytes are release-published":
     let dir = freshDir("arenapub")
     defer: removeDir(dir)
@@ -254,7 +255,7 @@ suite "arena reserve/publish ordering (design spec §4.5(c))":
 
 # --- (c) reaper vs a run holding shard0's flock -----------------------------
 
-suite "reaper vs starting/active run (design spec §4.5(c))":
+suite "reaper vs starting/active run (verification obligation (c))":
   test "a run holding shard0's flock is NOT reaped even when it looks stale":
     let dir = freshDir("reapflock")
     defer: removeDir(dir)
@@ -426,7 +427,7 @@ proc faultInjectAt(point: SchedulePoint; victimCount: int; label: string) =
   host.assertNoAbsolutePointers()
   host.detach()
 
-suite "multi-process SIGKILL fault injection (design spec §4.5(d))":
+suite "multi-process SIGKILL fault injection (verification obligation (d))":
   test "kill at spBeforeArenaPublish (bytes written, slot unpublished)":
     faultInjectAt(spBeforeArenaPublish, 1, "arenaPublish")
   test "kill at spBeforeSlotCas (about to claim the slot)":

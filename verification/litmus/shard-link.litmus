@@ -1,7 +1,8 @@
 C shard-link
 (*
- * nim-shm-gset shard-append publish (src/shm_gset.nim `appendShardFile`), design
- * spec §4.5(a) / §4.3.1 "publish-before-write".
+ * nim-shm-gset shard-append publish (src/shm_gset.nim `appendShardFile`),
+ * verification obligation (a); "publish-before-write" is described under
+ * "Growth by sharding" in the top-level README.
  *
  * A new shard is FULLY initialised (its header magic release-stored) and its
  * mapping munmap'd BEFORE the file is linked under its final name. Cross-process

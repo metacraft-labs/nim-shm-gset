@@ -162,7 +162,8 @@ proc terminateSelf*() {.gcsafe, raises: [].} =
 proc reserveMapBase*(size: int): pointer =
   ## Find an address where a shard of `size` bytes can legally be mapped, so the
   ## test can force a mapping to a base THE TEST picked rather than one the
-  ## kernel picked — which is how §4.5(b) shows the segment holds offsets only.
+  ## kernel picked — which is how verification obligation (b) shows the segment
+  ## holds offsets only.
   ##
   ## POSIX: reserve it with an anonymous `PROT_NONE` mapping. `MAP_FIXED` then
   ## replaces the reservation atomically, so nothing else can take the address in

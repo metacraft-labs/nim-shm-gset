@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Cross-compile the C11 atomics core for aarch64 and run it under qemu-aarch64
-# (design spec §4.5 ARM64 arm). IMPORTANT HONESTY CAVEAT: qemu-user does NOT
-# faithfully reproduce ARMv8 weak-memory relaxations — it is a FUNCTIONAL check
-# (aarch64 ABI / layout / compile correctness), NOT a weak-memory proof. Real
-# weak-memory coverage needs real ARM hardware, or the ARMv8 litmus tests
-# (../litmus/arch/*.AArch64.litmus, RUN and green) and the GenMC/RC11 run of this
-# same core (`just verify-models`). Both are wired now; see ../README.md, "The
-# ARM64 requirement", for what they do and do not settle.
+# (the ARM64 requirement, ../../README.md). IMPORTANT HONESTY CAVEAT: qemu-user
+# does NOT faithfully reproduce ARMv8 weak-memory relaxations — it is a
+# FUNCTIONAL check (aarch64 ABI / layout / compile correctness), NOT a
+# weak-memory proof. Real weak-memory coverage needs real ARM hardware, or the
+# ARMv8 litmus tests (../litmus/arch/*.AArch64.litmus, RUN and green) and the
+# GenMC/RC11 run of this same core (`just verify-models`). Both are wired now;
+# see ../README.md, "The ARM64 requirement", for what they do and do not settle.
 #
 # There is no aarch64 Nim toolchain in the dev shell, so only the C11 core (not
 # the Nim tests) is cross-built here. Run:
@@ -39,7 +39,7 @@ run_core() {
 }
 
 run_core "$here/shm_gset_core.c" "$out"
-# HM-2: the reset/recycling core, plus its RELAXED_SEAL control. Note that the
+# The reset/recycling core, plus its RELAXED_SEAL control. Note that the
 # control is expected to report ZERO straddles here: qemu-user does not
 # reproduce ARM's store buffer, so the control only demonstrates its point on
 # real hardware (see ../README.md for the x86-64 numbers) or under herd7.

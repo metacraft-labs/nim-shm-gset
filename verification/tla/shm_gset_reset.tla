@@ -1,8 +1,8 @@
 ----------------------------- MODULE shm_gset_reset -----------------------------
 (***************************************************************************)
-(* TLA+ model of the `nim-shm-gset` RESET / RECYCLING protocol (HM-2), the   *)
-(* §4.5(a) obligation for a lock-free, multi-process, crash-exposed          *)
-(* operation.                                                               *)
+(* TLA+ model of the `nim-shm-gset` RESET / RECYCLING protocol, under       *)
+(* verification obligation (a) for a lock-free, multi-process,              *)
+(* crash-exposed operation.                                                 *)
 (*                                                                          *)
 (* WHAT THIS MODELS — the recycling protocol under interleaving semantics:  *)
 (*   * a chain generation, authoritative in shard0, published by ONE store; *)
@@ -228,7 +228,7 @@ Visible == { slotVal[i] : i \in {j \in Slots : slotGen[j] = gen} }
 
 \* SAFETY 1 — NO CROSS-GENERATION LEAKAGE.
 \* Nothing an earlier action's producer inserted is ever visible under a later
-\* generation. This is the milestone's headline property and the cardinal sin
+\* generation. This is reset's headline property and the cardinal sin
 \* it prevents: one action's dependencies attributed to another.
 NoCrossGenerationLeak ==
     \A e \in Visible : e \in intended[gen]
